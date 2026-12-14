@@ -20,8 +20,10 @@ class TimerEngine: ObservableObject {
     // MARK: - Lifecycle
 
     deinit {
-        pause()
         systemTimer?.invalidate()
+        systemTimer = nil
+        timerWorkItem?.cancel()
+        timerWorkItem = nil
     }
 
     // MARK: - Actions
