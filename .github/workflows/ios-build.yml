@@ -21,9 +21,8 @@ jobs:
       - name: Show Swift version
         run: swift --version
 
-      - name: Build LiquidTimer for iOS
-        run: |
-          xcodebuild -scheme LiquidTimer -configuration Debug -sdk iphoneos -destination "generic/platform=iOS" -derivedDataPath build/DerivedData build
+      - name: Build LiquidTimer (swift build)
+        run: swift build
 
       - name: Package unsigned .ipa
         run: |
