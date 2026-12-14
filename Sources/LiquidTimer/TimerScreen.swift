@@ -94,7 +94,6 @@ struct TimerCardView: View {
             Text(formatDurationDDHH(timer.remainingSeconds))
                 .font(.system(.title, design: .monospaced))
                 .foregroundColor(timer.enabled ? Color.primary : Color.primary.opacity(0.4))
-                .redactedReason(timer.enabled ? [] : .placeholder)
                 .opacity(timer.enabled ? 1.0 : 0.4)
 
             HStack(spacing: 4) {
@@ -175,18 +174,18 @@ struct CounterView: View {
 
 // MARK: - Glass-effect container
 
-struct GlassEffectContainer: View {
-    let content: () -> View
+struct GlassEffectContainer<Content: View>: View {
+    let content: Content
 
-    init(@ViewBuilder content: @escaping () -> View) {
-        self.content = content
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
     }
 
     var body: some View {
         // TODO: Replace with iOS 26 Liquid Glass GlassEffectView when API is confirmed
         RoundedRectangle(cornerRadius: 20)
             .fill(.ultraThinMaterial)
-            .overlay(content().padding(20))
+            .overlay(content.padding(20))
     }
 }
 
