@@ -7,7 +7,7 @@ import PackageDescription
 let package = Package(
     name: "LiquidTimer",
     platforms: [
-        .iOS(.v26)
+        .iOS("26.0")
     ],
     products: [
         .executable(name: "LiquidTimer", targets: ["LiquidTimer"])
