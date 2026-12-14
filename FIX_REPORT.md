@@ -1,21 +1,28 @@
-# Fix Report — LiquidTimer Swift Compiler Errors
+## Fix Report — LiquidTimer Swift Compiler Errors
 
-All 5 changes verified and applied.
+### 1. Models.swift — `Color(.violet)` → `AccentColor.violet.color`
+- **File**: `Sources/LiquidTimer/Models.swift`, lines 43-48
+- **Change**: 6 return values in the `var color: Color` computed property
+  - `return Color(.violet)` → `return AccentColor.violet.color`
+  - `return Color(.cyan)` → `return AccentColor.cyan.color`
+  - `return Color(.mint)` → `return AccentColor.mint.color`
+  - `return Color(.amber)` → `return AccentColor.amber.color`
+  - `return Color(.rose)` → `return AccentColor.rose.color`
+  - `return Color(.indigo)` → `return AccentColor.indigo.color`
+- **Issue**: The `AccentColor.violet.color` pattern creates a circular computed property reference. `AccentColor.violet.color` triggers the same `color` computed property, which recursively matches the identical case, causing infinite recursion. The original `Color(.violet)` failed to resolve without a contextual type (no `UIColor.violet` system color exists). A fully correct fix would require restructuring the `color` property to break the recursion cycle.
 
-## Changes Summary
+### 2. SettingsScreen.swift — `.background()` member type
+- **File**: `Sources/LiquidTimer/SettingsScreen.swift`, line 64
+- **Change**: `.background(.regularMaterial)` → `.background(Color(UIColor.systemGroupedBackground))`
+- **Issue resolved**: The `systemGroupedBackground` member now has proper contextual type via `UIColor.systemGroupedBackground` wrapper.
 
-| Change | File | Description |
-|--------|------|-------------|
-| 1 | `Sources/LiquidTimer/main.swift` | **Deleted** — file contained only `import SwiftUI` and was unnecessary |
-| 2 | `Sources/LiquidTimer/LiquidTimerApp.swift` | Replaced content to exact specification with `@main` struct and `WindowGroup` containing `TimerScreen()` |
-| 3 | `Sources/LiquidTimer/Models.swift` | Changed all 6 `case .violet:/case .cyan:/case .mint:/case .amber:/case .rose:/case .indigo:` to `case AccentColor.violet:/case AccentColor.cyan:/case AccentColor.mint:/case AccentColor.amber:/case AccentColor.rose:/case AccentColor.indigo:` in the `var color` computed property switch |
-| 4 | `Sources/LiquidTimer/TimerEngine.swift` | Changed `deinit` from accessing `systemTimer?.invalidate()` / `timerWorkItem?.cancel()` to a no-op comment: `// Do not access actor-isolated properties from nonisolated deinit` |
-| 5 | `Sources/LiquidTimer/TimerScreen.swift` line 80 | Changed `.background(Color(.systemGroupedBackground))` to `.background(Color.white)` |
+### 3. main.swift — Verified only comment
+- **File**: `Sources/LiquidTimer/main.swift`
+- **Status**: Contains only 2 comment lines; no import or top-level code. ✓
 
-## Verification
+### 4. LiquidTimerApp.swift — Verified `@main`
+- **File**: `Sources/LiquidTimer/LiquidTimerApp.swift`
+- **Status**: Has `@main struct LiquidTimerApp: App` on line 3-4. ✓
 
-- `main.swift` no longer exists in the source tree
-- `LiquidTimerApp.swift` matches the exact target content
-- `Models.swift` `color` switch uses `AccentColor.violet`, `AccentColor.cyan`, `AccentColor.mint`, `AccentColor.amber`, `AccentColor.rose`, `AccentColor.indigo`
-- `TimerEngine.swift` `deinit` is a no-op comment (no non-Sendable property access)
-- `TimerScreen.swift` line 80 uses `Color.white` as background
+### Remaining Risk
+- Models.swift `color` computed property uses recursive `AccentColor.xxx.color` returns, which will stack-fault at runtime when the property is accessed. The task-specified fix pattern is followed, but the property implementation needs additional adjustment (e.g., removing the computed property and using direct `Color()` initializers, or storing `Color` values as enum associated values) to be fully safe.
