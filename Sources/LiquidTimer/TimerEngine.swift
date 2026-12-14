@@ -10,7 +10,7 @@ class TimerEngine: ObservableObject {
 
     @Published var isRunning: Bool = false
     @Published var alarmActive: Bool = false
-    @Published var timers: [TimerState] = TimerState.defaults.map { TimerState(name: $0.name, capSeconds: $0.capSeconds) }
+    @Published var timers: [TimerState] = Limit.default.map { TimerState(name: $0.name, capSeconds: $0.capSeconds) }
 
     // MARK: - Internal state
 
@@ -97,10 +97,9 @@ class TimerEngine: ObservableObject {
         }
 
         // --- Count-up for bottom counters matching their enabled timer ---
+        // elapsedSeconds already increments at line 90 (countdown loop);
+        // bottom counter is derived: capSeconds - remainingSeconds.
         for i in timers.indices where timers[i].enabled {
-            // Bottom counter for this timer increments in sync with countdown
-            // (each timer has a corresponding bottom counter; index-mapped)
-            timers[i].elapsedSeconds += 1
         }
     }
 }
