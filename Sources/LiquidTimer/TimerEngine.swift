@@ -20,10 +20,7 @@ class TimerEngine: ObservableObject {
     // MARK: - Lifecycle
 
     deinit {
-        systemTimer?.invalidate()
-        systemTimer = nil
-        timerWorkItem?.cancel()
-        timerWorkItem = nil
+        // Do not access actor-isolated properties from nonisolated deinit
     }
 
     // MARK: - Actions
