@@ -40,12 +40,12 @@ enum AccentColor: String, CaseIterable, Identifiable {
     /// Map to SwiftUI Color (placeholder; adapt to Liquid Glass semantic colors on Mac).
     var color: Color {
         switch self {
-        case AccentColor.violet:   return Color(.violet)
-        case AccentColor.cyan:     return Color(.cyan)
-        case AccentColor.mint:     return Color(.mint)
-        case AccentColor.amber:    return Color(.amber)
-        case AccentColor.rose:     return Color(.rose)
-        case AccentColor.indigo:   return Color(.indigo)
+        case .violet:   return .violet
+        case .cyan:     return .cyan
+        case .mint:     return .mint
+        case .amber:    return .amber
+        case .rose:     return .rose
+        case .indigo:   return .indigo
         }
     }
 }
