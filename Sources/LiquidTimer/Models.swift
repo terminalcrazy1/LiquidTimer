@@ -1,5 +1,4 @@
 // Models.swift — Data models for LiquidTimer (iOS 26, Liquid Glass)
-// TODO: Confirm iOS 26 Liquid Glass API signatures on a Mac
 
 import Foundation
 import SwiftUI

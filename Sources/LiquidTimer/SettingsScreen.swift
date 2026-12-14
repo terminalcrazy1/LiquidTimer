@@ -1,15 +1,12 @@
 // SettingsScreen.swift — Editable settings mirroring Liquid Glass layout (iOS 26)
-// TODO: Confirm iOS 26 Liquid Glass API signatures on a Mac.
 
 import SwiftUI
 
 struct SettingsScreen: View {
     @EnvironmentObject private var appSettings: AppSettings
     @State private var editedName = ""
-    @State private var selectedDuration: Int = 600   // 10 min default
+    @State private var selectedDuration: Int = 10
     @State private var selectedAccent: AccentColor = .violet
-    @State private var showingAlert = false
-
     var body: some View {
         NavigationStack {
             GlassEffectContainer {
@@ -18,7 +15,7 @@ struct SettingsScreen: View {
                     Section(header: Text("Timer Name")) {
                         TextField("Enter name", text: $editedName)
                             .textFieldStyle(.plain)
-                            .glassEffect()
+                            .liquidGlass()
                             .disableAutocorrection(true)
                     }
 
@@ -26,9 +23,9 @@ struct SettingsScreen: View {
                     Section(header: Text("Duration (minutes)")) {
                         Stepper("\(selectedDuration) min",
                                 value: $selectedDuration,
-                                in: 1...604800,
+                                in: 1...10080,
                                 step: 1)
-                        .glassEffect()
+                        .liquidGlass()
                     }
 
                     // --- Accent color segmented picker ---
@@ -45,7 +42,7 @@ struct SettingsScreen: View {
                             }
                         }
                         .pickerStyle(.segmented)
-                        .glassEffect()
+                        .liquidGlass()
                     }
 
                     // --- Reset defaults button ---
@@ -53,10 +50,10 @@ struct SettingsScreen: View {
                         Button("Reset to Defaults", role: .destructive) {
                             appSettings.defaults = Limit.default
                             editedName = ""
-                            selectedDuration = 600
+                            selectedDuration = 10
                             selectedAccent = .violet
                         }
-                        .glassEffect()
+                        .liquidGlass()
                         .foregroundColor(.red)
                     }
                 }
@@ -66,24 +63,24 @@ struct SettingsScreen: View {
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Done") {
-                            // Persist edited name into the first default limit
-                            if !editedName.isEmpty {
-                                appSettings.defaults[0].name = editedName
-                            }
-                            showingAlert = true
+                            saveChanges()
                         }
                     }
                 }
-                .alert("Changes not saved", isPresented: $showingAlert) {
-                    Button("Keep Changes", role: .cancel) { }
-                    Button("Discard", role: .destructive) { }
-                } message: {
-                    Text("Your edits will be lost if you leave without saving.")
-                }
             }
         }
+        .onAppear {
+            guard let first = appSettings.defaults.first else { return }
+            editedName = first.name
+            selectedDuration = max(1, first.capSeconds / 60)
+            selectedAccent = first.accentColor
+        }
+    }
+
+    private func saveChanges() {
+        guard !appSettings.defaults.isEmpty else { return }
+        appSettings.defaults[0].name = editedName.isEmpty ? "Short" : editedName
+        appSettings.defaults[0].capSeconds = selectedDuration * 60
+        appSettings.defaults[0].accentColor = selectedAccent
     }
 }
-
-// MARK: - Preview
-// TODO: @Previewable when iOS 26 preview infrastructure is stable

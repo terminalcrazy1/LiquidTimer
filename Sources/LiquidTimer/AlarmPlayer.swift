@@ -1,22 +1,33 @@
 // AlarmPlayer.swift — Looping alarm while alarmActive (iOS 26)
-// TODO: Confirm AudioServicesPlaySystemSystemSoundWithFlag API on iOS 26 Mac.
+
+import Foundation
+import AudioToolbox
 
 @MainActor
 class AlarmPlayer {
     static let shared = AlarmPlayer()
 
     private init() {}
+    private var alarmTimer: Timer?
 
     /// Start looping alarm. Call repeatedly while alarmActive is true.
     func start() {
-        print("🔔 Alarm started (looping)")
+        guard alarmTimer == nil else { return }
+        playAlert()
+        alarmTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.playAlert()
+            }
+        }
     }
 
     /// Silence the alarm.
     func stop() {
-        print("🔇 Alarm stopped")
+        alarmTimer?.invalidate()
+        alarmTimer = nil
+    }
+
+    private func playAlert() {
+        AudioServicesPlaySystemSound(1005)
     }
 }
-
-// MARK: - Preview
-// TODO: integrate with TimerEngine alarmActive flag when iOS 26 API is confirmed

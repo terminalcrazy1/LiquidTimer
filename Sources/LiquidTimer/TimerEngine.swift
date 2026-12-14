@@ -1,5 +1,4 @@
 // TimerEngine.swift — ObservableObject countdown engine (iOS 26, Liquid Glass)
-// TODO: Confirm iOS 26 Timer.scheduledTimer API and @MainActor behavior on a Mac.
 
 import Foundation
 import SwiftUI
@@ -15,12 +14,12 @@ class TimerEngine: ObservableObject {
     // MARK: - Internal state
 
     private var timerWorkItem: DispatchWorkItem?
-    private var systemTimer: Timer?  // Timer.scheduledTimer for 1‑sec ticks
+    private var systemTimer: Timer?
 
     // MARK: - Lifecycle
 
     deinit {
-        // Do not access actor-isolated properties from nonisolated deinit
+        // Timer cleanup is performed by pause(), stop(), and resetToCaps().
     }
 
     // MARK: - Actions
@@ -29,22 +28,25 @@ class TimerEngine: ObservableObject {
     func start() {
         isRunning = true
         alarmActive = false
+        AlarmPlayer.shared.stop()
         // Schedule 1‑sec ticks if not already scheduled
         if systemTimer == nil {
             systemTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-                self?.onSecondTick()
+                Task { @MainActor [weak self] in
+                    self?.onSecondTick()
+                }
             }
         }
-        // Ensure timers are enabled by default (toggle on first start)
-        if timers.first(where: { $0.id != nil }) == nil {
-            toggleEnabled(0)
-            toggleEnabled(1)
+        // Starting the engine enables both countdowns.
+        for i in timers.indices {
+            timers[i].enabled = true
         }
     }
 
     /// Pause the engine (freezes all countdown/countup).
     func pause() {
         isRunning = false
+        AlarmPlayer.shared.stop()
         systemTimer?.invalidate()
         systemTimer = nil
         timerWorkItem?.cancel()
@@ -68,6 +70,19 @@ class TimerEngine: ObservableObject {
             timers[i].elapsedSeconds = 0
         }
         alarmActive = false
+        AlarmPlayer.shared.stop()
+    }
+
+    func syncLimits(_ limits: [Limit]) {
+        guard limits.count == timers.count else { return }
+        for i in timers.indices {
+            timers[i].name = limits[i].name
+            timers[i].capSeconds = Double(limits[i].capSeconds)
+            timers[i].remainingSeconds = timers[i].capSeconds
+            timers[i].elapsedSeconds = 0
+        }
+        alarmActive = false
+        AlarmPlayer.shared.stop()
     }
 
     /// Tap-to-toggle enabled state for the timer at `timerIndex`.
@@ -83,6 +98,7 @@ class TimerEngine: ObservableObject {
     // MARK: - 1‑sec tick (engine loop)
 
     private func onSecondTick() {
+        guard isRunning else { return }
         // --- Countdown for enabled timers (no clamp at zero) ---
         for i in timers.indices where timers[i].enabled {
             timers[i].remainingSeconds -= 1
@@ -91,17 +107,8 @@ class TimerEngine: ObservableObject {
             // Trigger alarm when crossing zero (negative allowed)
             if timers[i].remainingSeconds <= 0 && !alarmActive {
                 alarmActive = true
-                // TODO: Fire alarm on iOS 26 (AudioServicesPlaySystemSoundWithFlag)
+                AlarmPlayer.shared.start()
             }
-        }
-
-        // --- Count-up for bottom counters matching their enabled timer ---
-        // elapsedSeconds already increments at line 90 (countdown loop);
-        // bottom counter is derived: capSeconds - remainingSeconds.
-        for i in timers.indices where timers[i].enabled {
         }
     }
 }
-
-// MARK: - Previews placeholder
-// TODO: Wrap in @Previewable when iOS 26 preview APIs solidify

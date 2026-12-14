@@ -1,11 +1,11 @@
 // TimerScreen.swift — Liquid Glass timer UI (iOS 26)
-// TODO: Confirm iOS 26 Liquid Glass GlassEffectContainer/API signatures on a Mac.
 
 import SwiftUI
 
 struct TimerScreen: View {
     @StateObject private var engine = TimerEngine()
-    @State private var selectedLimitIndex = 0
+    @EnvironmentObject private var appSettings: AppSettings
+    @State private var showingResetConfirmation = false
 
     var body: some View {
         NavigationStack {
@@ -19,7 +19,7 @@ struct TimerScreen: View {
                                 isEnabled: engine.timers[idx].enabled,
                                 onTap: { engine.toggleEnabled(idx) }
                             )
-                            .glassEffect()
+                            .liquidGlass()
                         }
                     }
 
@@ -42,14 +42,14 @@ struct TimerScreen: View {
                             .background(engine.alarmActive ? Color.red : Color.accentColor)
                             .clipShape(RoundedRectangle(cornerRadius: 12))
                     }
-                    .glassEffect()
-                    .disabled(engine.alarmActive && !engine.isRunning) // greyed out during alarm silent state
+                    .liquidGlass()
+                    .disabled(engine.alarmActive && !engine.isRunning)
 
                     // ROW 3: Two bottom counters counting up
                     HStack(spacing: 12) {
                         ForEach(0..<2) { idx in
                             CounterView(seconds: engine.timers[idx].elapsedSeconds)
-                                .glassEffect()
+                                .liquidGlass()
                         }
                     }
 
@@ -57,27 +57,35 @@ struct TimerScreen: View {
                     HStack(spacing: 12) {
                         Text("Timer")
                             .font(.subheadline)
-                            .glassEffect()
+                            .liquidGlass()
 
                         Button("Reset") {
-                            // TODO: confirmation gate (alert) on iOS 26
-                            engine.resetToCaps()
+                            showingResetConfirmation = true
                         }
-                        .glassEffect()
+                        .liquidGlass()
                         .foregroundColor(.red)
 
                         NavigationLink("Settings") {
                             SettingsScreen()
                                 .navigationTitle("Settings")
                         }
-                        .glassEffect()
+                        .liquidGlass()
                     }
                 }
                 .padding(16)
             }
             .navigationTitle("LiquidTimer")
-            .onAppear { engine.timers = Limit.default.map { TimerState(name: $0.name, capSeconds: Double($0.capSeconds)) } }
+            .onAppear { engine.syncLimits(appSettings.defaults) }
+            .onChange(of: appSettings.defaults) { _, newLimits in
+                engine.syncLimits(newLimits)
+            }
             .background(Color.white)
+            .alert("Reset timers?", isPresented: $showingResetConfirmation) {
+                Button("Reset", role: .destructive) {
+                    engine.resetToCaps()
+                }
+                Button("Cancel", role: .cancel) {}
+            }
         }
     }
 }
@@ -108,22 +116,21 @@ struct TimerCardView: View {
             }
         }
         .padding(12)
-        .glassEffect()
+        .liquidGlass()
         .background(Color(.systemFill).opacity(isEnabled ? 0.2 : 0.05))
         .cornerRadius(16)
         .onTapGesture(perform: onTap)
-        .disabled(!isEnabled) // dimmed interaction when disabled
     }
 
     private func formatDurationDDHH(_ seconds: Double) -> String {
-        let total = Int(seconds)
+        let total = max(0, Int(seconds))
         let days = total / 86400
         let hours = (total % 86400) / 3600
         return "\(days):\(hours >= 10 ? "" : "0")\(hours)"
     }
 
     private func formatDurationMMSS(_ seconds: Double) -> String {
-        let total = Int(seconds)
+        let total = max(0, Int(seconds))
         let mins = (total % 3600) / 60
         let secs = total % 60
         return "\(mins >= 10 ? "" : "0")\(mins):\(secs >= 10 ? "" : "0")\(secs)"
@@ -152,20 +159,20 @@ struct CounterView: View {
             }
         }
         .padding(12)
-        .glassEffect()
+        .liquidGlass()
         .background(Color(.systemFill).opacity(0.15))
         .cornerRadius(16)
     }
 
     private func formatDurationDDHH(_ seconds: Double) -> String {
-        let total = Int(seconds)
+        let total = max(0, Int(seconds))
         let days = total / 86400
         let hours = (total % 86400) / 3600
         return "\(days):\(hours >= 10 ? "" : "0")\(hours)"
     }
 
     private func formatDurationMMSS(_ seconds: Double) -> String {
-        let total = Int(seconds)
+        let total = max(0, Int(seconds))
         let mins = (total % 3600) / 60
         let secs = total % 60
         return "\(mins >= 10 ? "" : "0")\(mins):\(secs >= 10 ? "" : "0")\(secs)"
@@ -182,11 +189,14 @@ struct GlassEffectContainer<Content: View>: View {
     }
 
     var body: some View {
-        // TODO: Replace with iOS 26 Liquid Glass GlassEffectView when API is confirmed
         RoundedRectangle(cornerRadius: 20)
             .fill(.ultraThinMaterial)
             .overlay(content.padding(20))
     }
 }
 
-// TODO: Extend .glassEffect() modifier on View when iOS 26 SDK stabilises
+extension View {
+    func liquidGlass() -> some View {
+        self.background(.ultraThinMaterial)
+    }
+}
