@@ -1,13 +1,1 @@
-import SwiftUI
-
-@main
-struct LiquidTimerApp: App {
-    @StateObject private var appSettings = AppSettings()
-
-    var body: some Scene {
-        WindowGroup {
-            TimerScreen()
-                .environmentObject(appSettings)
-        }
-    }
-}
+// LiquidTimer entry point is defined in LiquidTimerApp.swift.
