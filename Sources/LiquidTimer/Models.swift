@@ -12,7 +12,7 @@ struct IdentifiableString: Identifiable, Hashable {
 
 struct Limit: Identifiable, Hashable {
     let id: UUID
-    let name: String
+    var name: String
     let capSeconds: Int
     let accentColor: AccentColor
 }
@@ -20,8 +20,8 @@ struct Limit: Identifiable, Hashable {
 extension Limit {
     static var `default`: [Limit] {
         [
-            Limit(id: UUID(), name: "Short", capSeconds: 600, accentColor: .violet),
-            Limit(id: UUID(), name: "Long", capSeconds: 28800, accentColor: .cyan),
+            Limit(id: UUID(), name: "Short", capSeconds: 600, accentColor: AccentColor.violet),
+            Limit(id: UUID(), name: "Long", capSeconds: 28800, accentColor: AccentColor.cyan),
         ]
     }
 }

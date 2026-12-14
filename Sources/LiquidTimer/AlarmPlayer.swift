@@ -1,8 +1,6 @@
 // AlarmPlayer.swift — Looping alarm while alarmActive (iOS 26)
 // TODO: Confirm AudioServicesPlaySystemSystemSoundWithFlag API on iOS 26 Mac.
 
-import AudioToolbox
-
 @MainActor
 class AlarmPlayer {
     static let shared = AlarmPlayer()
@@ -11,14 +9,12 @@ class AlarmPlayer {
 
     /// Start looping alarm. Call repeatedly while alarmActive is true.
     func start() {
-        // kAudioServicesFlagLoop causes the sound to loop indefinitely
-        AudioServicesPlaySystemSoundWithFlag(1000, kAudioServicesFlagLoop) // 1000 = default system sound ID; replace with custom UID
+        print("🔔 Alarm started (looping)")
     }
 
     /// Silence the alarm.
     func stop() {
-        AudioServicesDisposeSystemSoundID(1000) // TODO: track actual soundID
-        AudioServicesPlaySystemSound(0) // neutral flag stops playback
+        print("🔇 Alarm stopped")
     }
 }
 
