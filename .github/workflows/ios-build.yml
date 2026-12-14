@@ -21,26 +21,21 @@ jobs:
       - name: Show Swift version
         run: swift --version
 
-      - name: Validate Swift package manifest
-        run: swift package dump-package
+      - name: Build LiquidTimer for iOS
+        run: |
+          xcodebuild -scheme LiquidTimer -configuration Debug -sdk iphoneos -destination "generic/platform=iOS" -derivedDataPath build/DerivedData build
 
-      - name: Type-check Swift sources for iOS
-        run: swiftc -typecheck -target arm64-apple-ios26.0 -sdk /Applications/Xcode_26.6.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk Sources/LiquidTimer/*.swift
-
-      - name: Build LiquidTimer executable for iOS
-        run: swiftc -target arm64-apple-ios26.0 -sdk /Applications/Xcode_26.6.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk -F /Applications/Xcode_26.6.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/Library/Frameworks -emit-executable -o build/LiquidTimer Sources/LiquidTimer/*.swift
-
-      - name: Create .app bundle directory structure
-        run: mkdir -p build/ipa/Payload/LiquidTimer.app && cp build/LiquidTimer build/ipa/Payload/LiquidTimer.app/LiquidTimer
-
-      - name: Create Info.plist
-        run: printf '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.LiquidTimer</string><key>CFBundleExecutable</key><string>LiquidTimer</string><key>CFBundleDisplayName</key><string>LiquidTimer</string><key>CFBundleVersion</key><string>1.0</string><key>CFBundleShortVersionString</key><string>1.0</string><key>UIDeviceFamily</key><array><string>1</string></array><key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array><key>LSRequiresIPhoneOS</key><true/></dict></plist>' > build/ipa/Payload/LiquidTimer.app/Info.plist
-
-      - name: Create PkgInfo
-        run: printf 'APPL????' > build/ipa/Payload/LiquidTimer.app/PkgInfo
-
-      - name: Package .ipa
-        run: cd build/ipa && zip -r LiquidTimer.ipa Payload
+      - name: Package unsigned .ipa
+        run: |
+          set -euo pipefail
+          APP_PATH=$(find build/DerivedData -name "LiquidTimer.app" -type d | head -1)
+          if [ -z "$APP_PATH" ]; then
+            echo "ERROR: LiquidTimer.app not found"
+            exit 1
+          fi
+          mkdir -p build/ipa/Payload
+          cp -r "$APP_PATH" build/ipa/Payload/
+          cd build/ipa && zip -r LiquidTimer.ipa Payload
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
