@@ -61,7 +61,7 @@ struct SettingsScreen: View {
                     }
                 }
                 .scrollContentBackground(.hidden)
-                .background(Color(UIColor.systemGroupedBackground))
+                .background(Color.gray.opacity(0.1))
                 .navigationTitle("Settings")
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
