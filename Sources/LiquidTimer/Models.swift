@@ -12,8 +12,8 @@ struct IdentifiableString: Identifiable, Hashable {
 struct Limit: Identifiable, Hashable {
     let id: UUID
     var name: String
-    let capSeconds: Int
-    let accentColor: AccentColor
+    var capSeconds: Int
+    var accentColor: AccentColor
 }
 
 extension Limit {
@@ -50,7 +50,6 @@ enum AccentColor: String, CaseIterable, Identifiable {
 }
 
 /// Global app settings managed on @MainActor, holding two default limits.
-@MainActor
 class AppSettings: ObservableObject {
     @Published var defaults: [Limit] = Limit.default
 
