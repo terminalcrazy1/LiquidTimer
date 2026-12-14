@@ -21,13 +21,18 @@ jobs:
       - name: Show Swift version
         run: swift --version
 
-      - name: Generate Xcode project
-        run: swift package generate-xcodeproj
+      - name: Verify Xcode project exists
+        run: |
+          set -euo pipefail
+          if [ ! -f LiquidTimer.xcodeproj/project.pbxproj ]; then
+            echo "ERROR: LiquidTimer.xcodeproj/project.pbxproj not found"
+            exit 1
+          fi
 
       - name: Build iOS app
         run: |
           set -euo pipefail
-          xcodebuild -scheme LiquidTimer -configuration Debug -sdk iphoneos -destination "generic/platform=iOS" -derivedDataPath build/DerivedData build
+          xcodebuild -project LiquidTimer.xcodeproj -scheme LiquidTimer -configuration Debug -sdk iphoneos -destination "generic/platform=iOS" -derivedDataPath build/DerivedData build
 
       - name: Package unsigned .ipa
         run: |
