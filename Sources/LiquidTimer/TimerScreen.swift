@@ -76,7 +76,7 @@ struct TimerScreen: View {
                 .padding(16)
             }
             .navigationTitle("LiquidTimer")
-            .onAppear { engine.timers = Limit.default.map { TimerState(name: $0.name, capSeconds: $0.capSeconds) } }
+            .onAppear { engine.timers = Limit.default.map { TimerState(name: $0.name, capSeconds: Double($0.capSeconds)) } }
             .background(Color(.systemGroupedBackground))
         }
     }

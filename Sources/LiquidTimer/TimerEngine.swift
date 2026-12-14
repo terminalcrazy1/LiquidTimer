@@ -10,7 +10,7 @@ class TimerEngine: ObservableObject {
 
     @Published var isRunning: Bool = false
     @Published var alarmActive: Bool = false
-    @Published var timers: [TimerState] = Limit.default.map { TimerState(name: $0.name, capSeconds: $0.capSeconds) }
+    @Published var timers: [TimerState] = Limit.default.map { TimerState(name: $0.name, capSeconds: Double($0.capSeconds)) }
 
     // MARK: - Internal state
 

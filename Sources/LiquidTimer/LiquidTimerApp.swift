@@ -1,11 +1,16 @@
-// LiquidTimerApp.swift — helper struct (entry point moved to main.swift)
+@main
+struct LiquidTimerApp: App {
+    var body: some Scene {
+        WindowGroup {
+            TimerScreen()
+        }
+    }
+}
 
-import SwiftUI
-
-// Helper struct — no @main / App conformance; entry point is now in main.swift
+// Helper struct — no @main / App conformance; kept as a plain view helper
 struct LiquidTimerRootView: View {
     var body: some View {
-        // Kept as a plain view helper; main app entry is in main.swift
+        // Kept as a plain view helper; main app entry is in LiquidTimerApp
         Text("LiquidTimer")
     }
 }
