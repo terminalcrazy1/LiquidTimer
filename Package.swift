@@ -10,7 +10,7 @@ let package = Package(
         .iOS(.v26)
     ],
     products: [
-        .executable(name: "LiquidTimer", target: "LiquidTimer")
+        .executable(name: "LiquidTimer", targets: ["LiquidTimer"])
     ],
     targets: [
         .target(
