@@ -1,0 +1,41 @@
+name: LiquidTimer
+options:
+  bundleIdPrefix: com.terminalcrazy1
+  deploymentTarget:
+    iOS: "26.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: false
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    GENERATE_INFOPLIST_FILE: YES
+    DEVELOPMENT_TEAM: ""
+targets:
+  LiquidTimer:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/LiquidTimer
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.terminalcrazy1.LiquidTimer
+        PRODUCT_NAME: LiquidTimer
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        INFOPLIST_KEY_CFBundleDisplayName: LiquidTimer
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIRequiresFullScreen: NO
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+        SWIFT_STRICT_CONCURRENCY: complete
+        CODE_SIGN_STYLE: Automatic
+schemes:
+  LiquidTimer:
+    build:
+      targets:
+        LiquidTimer: all
+    run:
+      config: Debug
+    archive:
+      config: Release
