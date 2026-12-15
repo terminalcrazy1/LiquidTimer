@@ -165,28 +165,27 @@ LiquidTimer/
 │   └── SYNC.md
 ├── mobile/
 │   ├── project.yml
-│   └── Sources/LiquidTimer/
-│       ├── App/LiquidTimerApp.swift
-│       ├── Models/Models.swift
-│       ├── Services/
-│       │   ├── AlarmPlayer.swift
-│       │   ├── NotificationDelegate.swift
-│       │   ├── SyncManager.swift
-│       │   └── TimerStore.swift
-│       ├── Views/
-│       │   ├── AdjustTimerSheet.swift
-│       │   ├── ContentView.swift
-│       │   ├── HistoryView.swift
-│       │   ├── SettingsView.swift
-│       │   ├── TimerEditorSheet.swift
-│       │   └── TimersView.swift
-│       └── Resources/
-│           ├── alarm.wav
-│           └── Assets.xcassets/
+│   ├── App/LiquidTimerApp.swift
+│   ├── Models/Models.swift
+│   ├── Services/
+│   │   ├── AlarmPlayer.swift
+│   │   ├── NotificationDelegate.swift
+│   │   ├── SyncManager.swift
+│   │   └── TimerStore.swift
+│   ├── Views/
+│   │   ├── AdjustTimerSheet.swift
+│   │   ├── ContentView.swift
+│   │   ├── HistoryView.swift
+│   │   ├── SettingsView.swift
+│   │   ├── TimerEditorSheet.swift
+│   │   └── TimersView.swift
+│   └── Resources/
+│       ├── alarm.wav
+│       └── Assets.xcassets/
 └── README.md
 ```
 
-The desktop app reuses `mobile/Sources/LiquidTimer/Resources/alarm.wav` as a linked content file.
+The desktop app reuses `mobile/Resources/alarm.wav` as a linked content file.
 
 ## CI
 

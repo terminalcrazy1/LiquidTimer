@@ -23,7 +23,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Content Include="..\..\mobile\Sources\LiquidTimer\Resources\alarm.wav" Link="Assets\alarm.wav">
+    <Content Include="..\..\mobile\Resources\alarm.wav" Link="Assets\alarm.wav">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
   </ItemGroup>
