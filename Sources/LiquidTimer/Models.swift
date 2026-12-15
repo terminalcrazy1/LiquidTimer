@@ -62,7 +62,7 @@ enum ResetRule: Codable, Equatable, Sendable {
                 direction: .forward
             )
         case .weekly(let weekday, let hour, let minute):
-            let comps = DateComponents(weekday: weekday, hour: hour, minute: minute, second: 0)
+            let comps = DateComponents(hour: hour, minute: minute, second: 0, weekday: weekday)
             return calendar.nextDate(
                 after: date,
                 matching: comps,
