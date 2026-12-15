@@ -1,6 +1,8 @@
 # LiquidTimer
 
-A SwiftUI timer app for iOS 26, built with native Liquid Glass. Timers are driven by wall-clock timestamps rather than tick counters, so values stay accurate across pauses, resets, backgrounding, and relaunches.
+A timer app with an iOS 26 SwiftUI client built with native Liquid Glass, plus a Windows desktop client built with WPF and the .NET 10 Fluent theme. Timers are driven by wall-clock timestamps rather than tick counters, so values stay accurate across pauses, resets, backgrounding, and relaunches.
+
+Both clients can sync timers and history through your own free Firebase project. See [docs/SYNC.md](docs/SYNC.md).
 
 ## Features
 
@@ -16,13 +18,24 @@ A SwiftUI timer app for iOS 26, built with native Liquid Glass. Timers are drive
 - **Settings** — notification permission status with request/refresh actions, alarm sound toggle, and app info.
 - **Seeded data** — on first launch the app seeds a linked group with two countdowns: Screen Time (20h) and Violent / FPS (5h).
 
+The Windows desktop client has the same features: timer cards, linked groups, global Start / Stop, the timer editor, adjust dialog, history capped at 1000, settings, alarms, and the same seeded timers. It persists to `%LOCALAPPDATA%\LiquidTimer\state.json` and uses native Windows light/dark theming with a Mica backdrop.
+
 ## Requirements
+
+iOS:
 
 - Xcode 26
 - iOS 26 SDK and deployment target
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen) to generate the Xcode project (`brew install xcodegen`)
 
 There is no `Package.swift`. The project is defined by `project.yml`.
+
+Windows desktop:
+
+- Windows 11
+- [.NET 10 SDK](https://dotnet.microsoft.com/download)
+
+The desktop solution lives at `desktop/LiquidTimer.Desktop.sln` and uses no third-party packages beyond .NET.
 
 ## Quick start
 
@@ -49,15 +62,63 @@ xcodebuild \
   build
 ```
 
+Windows desktop, from the repo root:
+
+```sh
+dotnet test desktop/LiquidTimer.Core.Tests/LiquidTimer.Core.Tests.csproj -c Release
+dotnet build desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj -c Release
+```
+
+Then launch `desktop/LiquidTimer.Desktop/bin/Release/net10.0-windows/LiquidTimer.Desktop.exe`. For a debug run you can also use `dotnet run --project desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj`.
+
+## Sync
+
+Sync is optional and off by default. You supply a free Firebase project; the apps talk to its Realtime Database over REST with anonymous auth. Both apps need the same API key, database URL, and sync code. State is stored as one whole-state snapshot with last-writer-wins. Setup steps, the wire protocol, and limitations are in [docs/SYNC.md](docs/SYNC.md).
+
 ## Project layout
 
 ```text
 LiquidTimer/
-├── .github/workflows/ios-build.yml
+├── .github/workflows/
+│   ├── desktop-build.yml
+│   └── ios-build.yml
 ├── .gitignore
+├── desktop/
+│   ├── LiquidTimer.Desktop.sln
+│   ├── LiquidTimer.Core/
+│   │   ├── JsonCodec.cs
+│   │   ├── LiquidTimer.Core.csproj
+│   │   ├── Models.cs
+│   │   ├── StateStorage.cs
+│   │   ├── SyncService.cs
+│   │   └── TimerStore.cs
+│   ├── LiquidTimer.Core.Tests/
+│   │   ├── JsonParityTests.cs
+│   │   ├── LiquidTimer.Core.Tests.csproj
+│   │   ├── SyncServiceTests.cs
+│   │   └── TimerStoreTests.cs
+│   └── LiquidTimer.Desktop/
+│       ├── App.xaml
+│       ├── App.xaml.cs
+│       ├── app.manifest
+│       ├── Controls/TimerCard.cs
+│       ├── Dialogs/
+│       │   ├── AdjustDialog.cs
+│       │   ├── ConfirmDialog.cs
+│       │   └── TimerEditorDialog.cs
+│       ├── LiquidTimer.Desktop.csproj
+│       ├── MainWindow.cs
+│       ├── Pages/
+│       │   ├── HistoryPage.cs
+│       │   ├── SettingsPage.cs
+│       │   └── TimersPage.cs
+│       ├── Services/AlarmPlayer.cs
+│       ├── Theming.cs
+│       └── Ui.cs
 ├── docs/
 │   ├── ARCHITECTURE.md
-│   └── SPEC.md
+│   ├── SPEC.md
+│   └── SYNC.md
 ├── project.yml
 ├── README.md
 └── Sources/LiquidTimer/
@@ -66,6 +127,7 @@ LiquidTimer/
     ├── Services/
     │   ├── AlarmPlayer.swift
     │   ├── NotificationDelegate.swift
+    │   ├── SyncManager.swift
     │   └── TimerStore.swift
     ├── Views/
     │   ├── AdjustTimerSheet.swift
@@ -79,6 +141,8 @@ LiquidTimer/
         └── Assets.xcassets/
 ```
 
+The desktop app reuses `Sources/LiquidTimer/Resources/alarm.wav` as a linked content file.
+
 ## CI
 
 `.github/workflows/ios-build.yml` builds an unsigned IPA on a `macos-latest` runner. It runs on `workflow_dispatch`, `push`, and `pull_request`.
@@ -88,11 +152,25 @@ The job installs XcodeGen, runs `xcodegen generate`, builds the `LiquidTimer` sc
 - `LiquidTimer-unsigned-<sha>` — the IPA, kept for 14 days
 - `LiquidTimer-build-log-<sha>` — `build.log`, uploaded even if the build fails
 
+`.github/workflows/desktop-build.yml` runs on `windows-latest`. It triggers on `workflow_dispatch`, and on `push` and `pull_request` when `desktop/**` or the workflow file changes. It installs the .NET 10 SDK, runs the Core tests in Release, then builds the WPF desktop project in Release.
+
 ## Verification
 
-There are no unit, UI, or simulator tests in the repo. CI compiles the app only, and local builds were not run while authoring these docs. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the static verification limits.
+Desktop:
+
+- `dotnet test desktop/LiquidTimer.Core.Tests/LiquidTimer.Core.Tests.csproj -c Release` — 63 tests pass.
+- `dotnet build desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj -c Release` — builds clean.
+- The Release executable was launched locally on Windows 11 and opened a window.
+
+iOS:
+
+- There are no unit, UI, or simulator tests in the repo. CI compiles the app only.
+- Local Xcode builds were not run, since no macOS build host was available. The iOS sync code compiles in CI but was not run locally.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the static verification limits.
 
 ## Docs
 
 - [Architecture](docs/ARCHITECTURE.md) — layers, timer semantics, alarms, resets, assets, and concurrency.
+- [Sync](docs/SYNC.md) — Firebase setup, wire protocol, sync algorithm, and limitations.
 - [Spec](docs/SPEC.md) — original requirements.
