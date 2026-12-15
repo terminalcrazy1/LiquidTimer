@@ -34,6 +34,7 @@ struct AmbientBackground: View {
 
 struct ContentView: View {
     @EnvironmentObject private var store: TimerStore
+    @EnvironmentObject private var sync: SyncManager
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -63,11 +64,16 @@ struct ContentView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: store.showAlarmOverlay)
+        .onAppear {
+            sync.handleForeground()
+        }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 store.handleForeground()
+                sync.handleForeground()
             } else if newPhase == .background {
                 store.handleBackground()
+                sync.handleBackground()
             }
         }
     }

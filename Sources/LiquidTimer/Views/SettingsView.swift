@@ -3,12 +3,53 @@ import UIKit
 
 struct SettingsView: View {
     @EnvironmentObject private var store: TimerStore
+    @EnvironmentObject private var sync: SyncManager
     @Environment(\.openURL) private var openURL
+    @State private var apiKeyDraft = ""
+    @State private var databaseUrlDraft = ""
+    @State private var syncCodeDraft = ""
 
     private var soundBinding: Binding<Bool> {
         Binding(
             get: { store.state.soundEnabled },
             set: { store.setSoundEnabled($0) }
+        )
+    }
+
+    private var syncEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { sync.enabled },
+            set: { sync.setEnabled($0) }
+        )
+    }
+
+    private var apiKeyBinding: Binding<String> {
+        Binding(
+            get: { apiKeyDraft },
+            set: {
+                apiKeyDraft = $0
+                sync.setApiKey($0)
+            }
+        )
+    }
+
+    private var databaseUrlBinding: Binding<String> {
+        Binding(
+            get: { databaseUrlDraft },
+            set: {
+                databaseUrlDraft = $0
+                sync.setDatabaseUrl($0)
+            }
+        )
+    }
+
+    private var syncCodeBinding: Binding<String> {
+        Binding(
+            get: { syncCodeDraft },
+            set: {
+                syncCodeDraft = $0
+                sync.setSyncCode($0)
+            }
         )
     }
 
@@ -18,6 +59,7 @@ struct SettingsView: View {
                 VStack(spacing: 16) {
                     notificationsCard
                     soundCard
+                    syncCard
                     infoCard
                 }
                 .padding(.horizontal, 16)
@@ -27,6 +69,11 @@ struct SettingsView: View {
             .scrollContentBackground(.hidden)
             .background(Color.clear)
             .navigationTitle("Settings")
+            .onAppear {
+                apiKeyDraft = sync.apiKey
+                databaseUrlDraft = sync.databaseUrl
+                syncCodeDraft = sync.syncCode
+            }
         }
     }
 
@@ -117,6 +164,108 @@ struct SettingsView: View {
             .regular.tint(Color.teal.opacity(0.18)),
             in: RoundedRectangle(cornerRadius: 24, style: .continuous)
         )
+    }
+
+    private var syncCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Sync", systemImage: "arrow.triangle.2.circlepath.icloud")
+                .font(.headline)
+
+            Toggle(isOn: syncEnabledBinding) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Enable free sync")
+                        .fontWeight(.semibold)
+                    Text("Syncs timers through Firebase Realtime Database using a pairing code.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .tint(.cyan)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("API key")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("Firebase Web API key", text: apiKeyBinding)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Database URL")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("https://your-project.firebaseio.com", text: databaseUrlBinding)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Sync code")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    TextField("Pairing code", text: syncCodeBinding)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .textFieldStyle(.roundedBorder)
+                    Button {
+                        sync.generateSyncCode()
+                        syncCodeDraft = sync.syncCode
+                    } label: {
+                        Label("Generate", systemImage: "wand.and.stars")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.glass)
+                }
+            }
+
+            HStack {
+                Text("Status")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(sync.status.label)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(syncStatusColor)
+                    .multilineTextAlignment(.trailing)
+            }
+            .font(.footnote)
+
+            HStack(spacing: 10) {
+                Button {
+                    sync.syncNow()
+                } label: {
+                    Label("Sync Now", systemImage: "arrow.clockwise")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 6)
+                }
+                .buttonStyle(.glassProminent)
+                .tint(.cyan)
+                .disabled(!sync.enabled || sync.status == .syncing)
+            }
+
+            Text("Enter the same sync code on another device to share timers. Sync uses HTTPS only; the API key and code are stored locally on this device.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassEffect(
+            .regular.tint(Color.mint.opacity(0.18)),
+            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
+        )
+    }
+
+    private var syncStatusColor: Color {
+        switch sync.status {
+        case .synced: return .green
+        case .error: return .red
+        case .syncing: return .cyan
+        case .disabled, .idle: return .gray
+        }
     }
 
     private var infoCard: some View {

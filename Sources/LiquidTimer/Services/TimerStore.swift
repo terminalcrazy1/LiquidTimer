@@ -14,6 +14,10 @@ final class TimerStore: ObservableObject {
     nonisolated(unsafe) private let notificationDelegate = NotificationDelegate()
     private let alarmPlayer = AlarmPlayer()
     private var tickerTask: Task<Void, Never>?
+    /// Invoked after every local state save (never after a remote apply).
+    var onLocalSave: (@MainActor () -> Void)?
+    private var isApplyingRemote = false
+    private var launchCatchUpChanged = false
 
     init() {
         let loaded = Self.loadState()
@@ -26,7 +30,15 @@ final class TimerStore: ObservableObject {
         }
         refreshNotificationAuthState()
         startTicker()
-        processCatchUp(now: Date())
+        launchCatchUpChanged = processCatchUp(now: Date())
+    }
+
+    /// True once if launch-time catch-up mutated state before sync was wired in,
+    /// so the sync manager can mark it dirty and push it.
+    func takeLaunchPendingChange() -> Bool {
+        guard launchCatchUpChanged else { return false }
+        launchCatchUpChanged = false
+        return true
     }
 
     // MARK: - Persistence
@@ -58,6 +70,20 @@ final class TimerStore: ObservableObject {
         encoder.outputFormatting = [.prettyPrinted]
         guard let data = try? encoder.encode(state) else { return }
         try? data.write(to: Self.stateURL, options: .atomic)
+        if !isApplyingRemote {
+            onLocalSave?()
+        }
+    }
+
+    /// Replaces the entire state with a remote snapshot without marking it dirty
+    /// or notifying sync, then refreshes notifications and catch-up state.
+    func applyRemote(state newState: AppState) {
+        isApplyingRemote = true
+        defer { isApplyingRemote = false }
+        state = newState
+        save()
+        rescheduleNotifications()
+        tick(now: Date())
     }
 
     private func seed(now: Date = Date()) {
@@ -553,7 +579,8 @@ final class TimerStore: ObservableObject {
         rescheduleNotifications(now: now)
     }
 
-    func processCatchUp(now: Date = Date()) {
+    @discardableResult
+    func processCatchUp(now: Date = Date()) -> Bool {
         var changed = checkAlarms(now: now, trigger: true)
         if processScheduledResets(now: now) {
             changed = true
@@ -562,6 +589,7 @@ final class TimerStore: ObservableObject {
             save()
         }
         rescheduleNotifications(now: now)
+        return changed
     }
 
     // MARK: - Notifications
