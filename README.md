@@ -93,14 +93,14 @@ The installer is not code-signed, so Windows SmartScreen may warn the first time
 
 ## Sync
 
-Sync is optional and off by default. You supply a free Firebase project; the apps use its Realtime Database REST API with anonymous auth and a realtime SSE stream, falling back to polling only when the stream is not connected. Both apps need the same API key, database URL, and sync code.
+Sync is optional and off by default. You supply a free Firebase project; the apps use its Realtime Database REST API with anonymous auth and a realtime SSE stream. The stream is the fast path, and a 10 second safety poll keeps running while sync is on and the app is active so missed or stalled stream events are still caught. Both apps need the same API key, database URL, and sync code.
 
 Every sync runs the same pull-merge-push cycle against a persisted base snapshot: the last state each app synced or adopted. Merges are three-way, over base, local, and remote:
 
 - Timer fields merge per field. If only one side changed a field, that change is kept. If both changed the same field, or local deleted a timer that the remote still has, the remote wins. A remote deletion wins.
 - History entries merge by `id` as a union, with remote copies winning duplicate ids.
 - Setting changes resolve per field the same way: a side that differs from base wins, and the remote breaks a tie.
-- Running state (`isRunning` plus each timer's accumulated seconds and start timestamp) moves as one block, not per field. A clean local state takes the remote running state. A dirty local state keeps its own when its dirty time is at least the remote `changedAt`; otherwise it takes the remote one. If the merged state is stopped, every timer's start timestamp is cleared.
+- Running state (`isRunning` plus each timer's accumulated seconds and start timestamp) moves as one block, not per field. A clean local state takes the remote running state. With a dirty local state and a base snapshot, each side's running state is compared against the base: if only local differs from the base, local wins; if only remote differs, remote wins; if both differ, the later timestamp wins (local dirty time against remote `changedAt`). Without a base snapshot, the timestamp comparison decides. This stops an unrelated local edit from keeping a timer running after another device stopped it. If the merged state is stopped, every timer's start timestamp is cleared.
 
 Both apps write schema `2` documents. They accept legacy schema `1` documents and promote them to `2`, and reject any other schema.
 
@@ -202,7 +202,7 @@ The job installs XcodeGen, runs `xcodegen generate`, builds the `LiquidTimer` sc
 
 Desktop:
 
-- `dotnet test desktop/LiquidTimer.Core.Tests/LiquidTimer.Core.Tests.csproj -c Release` — 122 tests pass.
+- `dotnet test desktop/LiquidTimer.Core.Tests/LiquidTimer.Core.Tests.csproj -c Release` — 130 tests pass.
 - `dotnet build desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj -c Release` — builds clean with the embedded `AppIcon.ico`.
 - The Release executable was launched locally on Windows 11 and opened a window.
 - The self-contained publish and the Inno Setup installer were built locally. A silent install put the exe and `Assets/alarm.wav` in `%LOCALAPPDATA%\Programs\LiquidTimer`, added the Start Menu shortcut, and launched. A silent uninstall removed the install folder and shortcut and left `%LOCALAPPDATA%\LiquidTimer\state.json` in place.

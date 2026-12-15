@@ -21,8 +21,8 @@ public sealed record SyncStatus(SyncStatusKind Kind, string Message);
 /// Protocol matches the iOS SyncManager: doc {databaseUrl}/sync/{syncCode}.json?auth=idToken,
 /// envelope {schema,updatedAt,changedAt,deviceId,state}. Three-way pull-merge-push against the
 /// persisted last-synced base state, with remote-primary entry-id union merge for history.
-/// Desktop pushes promptly on local saves and listens to the RTDB SSE stream, falling back
-/// to polling only while the stream is unavailable.
+/// Desktop pushes promptly on local saves and listens to the RTDB SSE stream, with an
+/// always-on safety poll while active and enabled (SSE remains the fast path).
 /// </summary>
 public sealed class SyncService : IDisposable
 {
@@ -502,11 +502,8 @@ public sealed class SyncService : IDisposable
                 {
                     break;
                 }
-                if (_streamConnected)
-                {
-                    // Connected stream is the source of truth: no periodic poll GETs.
-                    continue;
-                }
+                // Safety net: always poll while active and enabled. The stream remains the
+                // fast path, but a connected stream can still miss or stall events.
                 await PullSafeAsync();
             }
         }
@@ -887,8 +884,38 @@ public sealed class SyncService : IDisposable
             localAtFetchStart = _store.State;
         }
 
-        var preferLocalRuntime = wasDirtyAtFetchStart && dirtyAtFetchStart >= remoteChangedAt;
-        var merged = StateMerge.Merge(Config.BaseState(), localAtFetchStart, env.State, preferLocalRuntime);
+        var baseState = Config.BaseState();
+        bool preferLocalRuntime;
+        if (!wasDirtyAtFetchStart)
+        {
+            preferLocalRuntime = false;
+        }
+        else if (baseState is not null)
+        {
+            var localRuntimeChanged = !StateMerge.RuntimeEqual(baseState, localAtFetchStart);
+            var remoteRuntimeChanged = !StateMerge.RuntimeEqual(baseState, env.State);
+            if (localRuntimeChanged && !remoteRuntimeChanged)
+            {
+                preferLocalRuntime = true;
+            }
+            else if (!localRuntimeChanged && remoteRuntimeChanged)
+            {
+                preferLocalRuntime = false;
+            }
+            else if (localRuntimeChanged && remoteRuntimeChanged)
+            {
+                preferLocalRuntime = dirtyAtFetchStart >= remoteChangedAt;
+            }
+            else
+            {
+                preferLocalRuntime = false;
+            }
+        }
+        else
+        {
+            preferLocalRuntime = dirtyAtFetchStart >= remoteChangedAt;
+        }
+        var merged = StateMerge.Merge(baseState, localAtFetchStart, env.State, preferLocalRuntime);
 
         if (!wasDirtyAtFetchStart)
         {

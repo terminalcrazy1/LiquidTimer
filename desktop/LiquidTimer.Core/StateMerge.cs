@@ -82,6 +82,61 @@ public static class StateMerge
         };
     }
 
+    /// <summary>
+    /// Runtime equality matching iOS SyncManager.runtimeEqual: global isRunning plus
+    /// per-unit accumulatedSeconds/startedAt, ignoring idle zero-runtime units.
+    /// </summary>
+    public static bool RuntimeEqual(AppState? a, AppState? b)
+    {
+        if (ReferenceEquals(a, b))
+        {
+            return true;
+        }
+        if (a is null || b is null)
+        {
+            return false;
+        }
+        if (a.IsRunning != b.IsRunning)
+        {
+            return false;
+        }
+        var left = RuntimeUnits(a.Units);
+        var right = RuntimeUnits(b.Units);
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+        foreach (var (key, lhs) in left)
+        {
+            if (!right.TryGetValue(key, out var rhs)
+                || lhs.AccumulatedSeconds != rhs.AccumulatedSeconds
+                || lhs.StartedAt != rhs.StartedAt)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static Dictionary<string, (double AccumulatedSeconds, DateTimeOffset? StartedAt)> RuntimeUnits(
+        List<TimerUnit>? units)
+    {
+        var map = new Dictionary<string, (double, DateTimeOffset?)>(StringComparer.Ordinal);
+        if (units is null)
+        {
+            return map;
+        }
+        foreach (var unit in units)
+        {
+            if (unit is null || (unit.AccumulatedSeconds == 0 && unit.StartedAt is null))
+            {
+                continue;
+            }
+            map[UnitKey(unit)] = (unit.AccumulatedSeconds, unit.StartedAt);
+        }
+        return map;
+    }
+
     /// <summary>Deep state equality matching Swift AppState/TimerUnit/HistoryEntry Equatable.</summary>
     public static bool StatesEqual(AppState? a, AppState? b)
     {

@@ -540,9 +540,9 @@ final class SyncManager: ObservableObject {
                     break
                 }
                 guard let self, !Task.isCancelled, self.enabled, self.isActive else { break }
-                if !self.streamConnected {
-                    self.syncNow()
-                }
+                // Safety net: always poll while active and enabled. SSE remains the fast path,
+                // but a connected stream can still miss or stall events.
+                self.syncNow()
             }
         }
     }
@@ -911,7 +911,24 @@ final class SyncManager: ObservableObject {
             localSnapshot = store.state
         }
 
-        let preferLocalRuntime = snapshotWasDirty && snapshotDirtyAt >= remoteChangedAt
+        let preferLocalRuntime: Bool
+        if !snapshotWasDirty {
+            preferLocalRuntime = false
+        } else if let base = lastSyncedState {
+            let localChanged = !Self.runtimeEqual(base, localSnapshot)
+            let remoteChanged = !Self.runtimeEqual(base, remote.state)
+            if localChanged && !remoteChanged {
+                preferLocalRuntime = true
+            } else if !localChanged && remoteChanged {
+                preferLocalRuntime = false
+            } else if localChanged && remoteChanged {
+                preferLocalRuntime = snapshotDirtyAt >= remoteChangedAt
+            } else {
+                preferLocalRuntime = false
+            }
+        } else {
+            preferLocalRuntime = snapshotDirtyAt >= remoteChangedAt
+        }
         let merged = Self.mergeStates(
             base: lastSyncedState,
             local: localSnapshot,
@@ -1092,6 +1109,27 @@ final class SyncManager: ObservableObject {
                 remote: remote.hasSeeded
             )
         )
+    }
+
+    /// Runtime equality: global isRunning plus per-unit accumulatedSeconds/startedAt,
+    /// ignoring idle zero-runtime units (0 accumulated and nil startedAt).
+    nonisolated static func runtimeEqual(_ a: AppState, _ b: AppState) -> Bool {
+        guard a.isRunning == b.isRunning else { return false }
+        func runtimeUnits(_ state: AppState) -> [String: (Double, Date?)] {
+            var map: [String: (Double, Date?)] = [:]
+            for unit in state.units {
+                if unit.accumulatedSeconds == 0 && unit.startedAt == nil { continue }
+                map[unitKey(unit.id)] = (unit.accumulatedSeconds, unit.startedAt)
+            }
+            return map
+        }
+        let left = runtimeUnits(a)
+        let right = runtimeUnits(b)
+        guard left.count == right.count else { return false }
+        for (key, lhs) in left {
+            guard let rhs = right[key], lhs.0 == rhs.0, lhs.1 == rhs.1 else { return false }
+        }
+        return true
     }
 
     nonisolated static func statesEqual(_ a: AppState, _ b: AppState) -> Bool {

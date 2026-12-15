@@ -556,6 +556,203 @@ public class SyncServiceTests
         Assert.NotNull(h.Store.State.Units[0].StartedAt);
     }
 
+    private static AppState CloneState(AppState state) =>
+        JsonCodec.DeserializeState(JsonCodec.SerializeState(state));
+
+    [Fact]
+    public async Task Pull_DirtyLocalUnrelatedEdit_RemoteStopped_RemoteRuntimeWinsAndPushesStopped()
+    {
+        using var h = new Harness();
+        h.NowMs += 1000;
+        var unitId = h.Store.State.Units[0].Id;
+        h.Store.SetEnabled(unitId, true);
+        h.Store.Start();
+        var baseState = CloneState(h.Store.State);
+        h.Config.SetBaseState(baseState);
+        h.NowMs += 1000;
+        var dirtyAt = h.NowMs;
+        h.Store.SetSoundEnabled(false); // unrelated local dirty edit, runtime unchanged from base
+
+        var remoteState = CloneState(baseState);
+        remoteState.IsRunning = false;
+        remoteState.Units[0].AccumulatedSeconds = 25;
+        foreach (var unit in remoteState.Units)
+        {
+            unit.StartedAt = null;
+        }
+        var remoteChangedAt = dirtyAt - 1000;
+        h.Handler.Responder = (request, _) =>
+        {
+            if (IsAuthSignUp(request)) return SignUpResponse();
+            if (IsDocGet(request))
+            {
+                return Json(
+                    HttpStatusCode.OK,
+                    RemoteJson(dirtyAt + 500, remoteState, changedAt: remoteChangedAt),
+                    "\"etag-r\"");
+            }
+            if (IsDocPut(request)) return Json(HttpStatusCode.OK, "{}", "\"etag-pushed\"");
+            return new HttpResponseMessage(HttpStatusCode.NotImplemented);
+        };
+
+        await h.Service.PullAsync();
+
+        Assert.Equal(SyncStatusKind.Synced, h.Service.Status.Kind);
+        var put = h.Handler.Requests.Single(r => r.Method == "PUT");
+        var root = JsonDocument.Parse(put.Body).RootElement;
+        Assert.False(root.GetProperty("state").GetProperty("isRunning").GetBoolean());
+        Assert.False(root.GetProperty("state").GetProperty("soundEnabled").GetBoolean());
+        var pushedUnit = root.GetProperty("state").GetProperty("units").EnumerateArray()
+            .Single(u => u.GetProperty("name").GetString() == "Screen Time");
+        Assert.False(pushedUnit.TryGetProperty("startedAt", out _));
+        Assert.Equal(25, pushedUnit.GetProperty("accumulatedSeconds").GetDouble());
+        Assert.Equal(dirtyAt, root.GetProperty("changedAt").GetInt64());
+        Assert.False(h.Store.State.IsRunning);
+        Assert.All(h.Store.State.Units, u => Assert.Null(u.StartedAt));
+        Assert.False(h.Store.State.SoundEnabled);
+    }
+
+    [Fact]
+    public async Task Pull_DirtyLocalStop_RemoteRunningUnchanged_RemoteNewer_LocalRuntimeStillWins()
+    {
+        using var h = new Harness();
+        h.NowMs += 1000;
+        var unitId = h.Store.State.Units[0].Id;
+        h.Store.SetEnabled(unitId, true);
+        h.Store.Start();
+        var baseState = CloneState(h.Store.State);
+        h.Config.SetBaseState(baseState);
+        h.NowMs += 5000;
+        h.Store.Stop();
+        var dirtyAt = h.NowMs;
+        var localElapsed = h.Store.State.Units[0].AccumulatedSeconds;
+
+        var remoteState = CloneState(baseState); // running runtime unchanged from base
+        remoteState.Units[0].Name = "Remote Name";
+        var remoteChangedAt = dirtyAt + 1000;
+        h.Handler.Responder = (request, _) =>
+        {
+            if (IsAuthSignUp(request)) return SignUpResponse();
+            if (IsDocGet(request))
+            {
+                return Json(
+                    HttpStatusCode.OK,
+                    RemoteJson(dirtyAt + 2000, remoteState, changedAt: remoteChangedAt),
+                    "\"etag-r\"");
+            }
+            if (IsDocPut(request)) return Json(HttpStatusCode.OK, "{}", "\"etag-pushed\"");
+            return new HttpResponseMessage(HttpStatusCode.NotImplemented);
+        };
+
+        await h.Service.PullAsync();
+
+        Assert.Equal(SyncStatusKind.Synced, h.Service.Status.Kind);
+        var put = h.Handler.Requests.Single(r => r.Method == "PUT");
+        var root = JsonDocument.Parse(put.Body).RootElement;
+        Assert.False(root.GetProperty("state").GetProperty("isRunning").GetBoolean());
+        var pushedUnit = root.GetProperty("state").GetProperty("units").EnumerateArray()
+            .Single(u => u.GetProperty("name").GetString() == "Remote Name");
+        Assert.False(pushedUnit.TryGetProperty("startedAt", out _));
+        Assert.Equal(localElapsed, pushedUnit.GetProperty("accumulatedSeconds").GetDouble());
+        Assert.Equal(remoteChangedAt, root.GetProperty("changedAt").GetInt64());
+        Assert.False(h.Store.State.IsRunning);
+        Assert.All(h.Store.State.Units, u => Assert.Null(u.StartedAt));
+    }
+
+    [Fact]
+    public async Task Pull_BothRuntimeChanged_LocalNewer_LocalRuntimeWins()
+    {
+        using var h = new Harness();
+        h.NowMs += 1000;
+        var unitId = h.Store.State.Units[0].Id;
+        h.Store.SetEnabled(unitId, true);
+        h.Store.Start();
+        var baseState = CloneState(h.Store.State);
+        h.Config.SetBaseState(baseState);
+        h.NowMs += 5000;
+        h.Store.Stop();
+        var dirtyAt = h.NowMs;
+        var localElapsed = h.Store.State.Units[0].AccumulatedSeconds;
+
+        var remoteState = CloneState(baseState);
+        var remoteStartedAt = baseState.Units[0].StartedAt!.Value.AddSeconds(10);
+        remoteState.Units[0].AccumulatedSeconds = 9;
+        remoteState.Units[0].StartedAt = remoteStartedAt;
+        var remoteChangedAt = dirtyAt - 1000;
+        h.Handler.Responder = (request, _) =>
+        {
+            if (IsAuthSignUp(request)) return SignUpResponse();
+            if (IsDocGet(request))
+            {
+                return Json(
+                    HttpStatusCode.OK,
+                    RemoteJson(dirtyAt + 500, remoteState, changedAt: remoteChangedAt),
+                    "\"etag-r\"");
+            }
+            if (IsDocPut(request)) return Json(HttpStatusCode.OK, "{}", "\"etag-pushed\"");
+            return new HttpResponseMessage(HttpStatusCode.NotImplemented);
+        };
+
+        await h.Service.PullAsync();
+
+        Assert.Equal(SyncStatusKind.Synced, h.Service.Status.Kind);
+        var put = h.Handler.Requests.Single(r => r.Method == "PUT");
+        var root = JsonDocument.Parse(put.Body).RootElement;
+        Assert.False(root.GetProperty("state").GetProperty("isRunning").GetBoolean());
+        var pushedUnit = root.GetProperty("state").GetProperty("units").EnumerateArray()
+            .Single(u => u.GetProperty("name").GetString() == "Screen Time");
+        Assert.False(pushedUnit.TryGetProperty("startedAt", out _));
+        Assert.Equal(localElapsed, pushedUnit.GetProperty("accumulatedSeconds").GetDouble());
+        Assert.Equal(dirtyAt, root.GetProperty("changedAt").GetInt64());
+    }
+
+    [Fact]
+    public async Task Pull_BothRuntimeChanged_LocalOlder_RemoteRuntimeWins()
+    {
+        using var h = new Harness();
+        h.NowMs += 1000;
+        var unitId = h.Store.State.Units[0].Id;
+        h.Store.SetEnabled(unitId, true);
+        h.Store.Start();
+        var baseState = CloneState(h.Store.State);
+        h.Config.SetBaseState(baseState);
+        h.NowMs += 5000;
+        h.Store.Stop();
+        var dirtyAt = h.NowMs;
+
+        var remoteState = CloneState(baseState);
+        var remoteStartedAt = baseState.Units[0].StartedAt!.Value.AddSeconds(10);
+        remoteState.Units[0].AccumulatedSeconds = 9;
+        remoteState.Units[0].StartedAt = remoteStartedAt;
+        var remoteChangedAt = dirtyAt + 1000;
+        h.Handler.Responder = (request, _) =>
+        {
+            if (IsAuthSignUp(request)) return SignUpResponse();
+            if (IsDocGet(request))
+            {
+                return Json(
+                    HttpStatusCode.OK,
+                    RemoteJson(dirtyAt + 2000, remoteState, changedAt: remoteChangedAt),
+                    "\"etag-r\"");
+            }
+            if (IsDocPut(request)) return Json(HttpStatusCode.OK, "{}", "\"etag-pushed\"");
+            return new HttpResponseMessage(HttpStatusCode.NotImplemented);
+        };
+
+        await h.Service.PullAsync();
+
+        Assert.Equal(SyncStatusKind.Synced, h.Service.Status.Kind);
+        var put = h.Handler.Requests.Single(r => r.Method == "PUT");
+        var root = JsonDocument.Parse(put.Body).RootElement;
+        Assert.True(root.GetProperty("state").GetProperty("isRunning").GetBoolean());
+        var pushedUnit = root.GetProperty("state").GetProperty("units").EnumerateArray()
+            .Single(u => u.GetProperty("name").GetString() == "Screen Time");
+        Assert.True(pushedUnit.TryGetProperty("startedAt", out _));
+        Assert.Equal(9, pushedUnit.GetProperty("accumulatedSeconds").GetDouble());
+        Assert.Equal(remoteChangedAt, root.GetProperty("changedAt").GetInt64());
+        Assert.True(h.Store.State.IsRunning);
+    }
+
     [Fact]
     public void ApplyRemote_StoppedState_SanitizesStartedAtAndElapsedFreezes()
     {

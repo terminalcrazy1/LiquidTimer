@@ -206,6 +206,62 @@ public class StateMergeTests
     }
 
     [Fact]
+    public void RuntimeEqual_IgnoresIdleZeroUnits()
+    {
+        var left = State([Unit(IdA), Unit(IdB)], isRunning: false);
+        var right = State([Unit(IdA, accumulatedSeconds: 0, startedAt: null)], isRunning: false);
+
+        Assert.True(StateMerge.RuntimeEqual(left, right));
+    }
+
+    [Fact]
+    public void RuntimeEqual_DetectsAccumulatedAndStartedAtDifferences()
+    {
+        var baseline = State([Unit(IdA, accumulatedSeconds: 5, startedAt: T0)], isRunning: true);
+        var same = State([Unit(IdA, accumulatedSeconds: 5, startedAt: T0)], isRunning: true);
+        var differentAccumulated = State([Unit(IdA, accumulatedSeconds: 6, startedAt: T0)], isRunning: true);
+        var differentStartedAt = State([Unit(IdA, accumulatedSeconds: 5, startedAt: T0.AddSeconds(1))], isRunning: true);
+        var differentRunning = State([Unit(IdA, accumulatedSeconds: 5, startedAt: T0)], isRunning: false);
+
+        Assert.True(StateMerge.RuntimeEqual(baseline, same));
+        Assert.False(StateMerge.RuntimeEqual(baseline, differentAccumulated));
+        Assert.False(StateMerge.RuntimeEqual(baseline, differentStartedAt));
+        Assert.False(StateMerge.RuntimeEqual(baseline, differentRunning));
+    }
+
+    [Fact]
+    public void Merge_BaseRunning_LocalRunningUnrelatedEdit_RemoteStopped_PrefersRemoteRuntime()
+    {
+        var baseState = State([Unit(IdA, name: "Base", accumulatedSeconds: 5, startedAt: T0)], isRunning: true);
+        var local = State([Unit(IdA, name: "Local", accumulatedSeconds: 5, startedAt: T0)], isRunning: true);
+        var remote = State([Unit(IdA, name: "Base", accumulatedSeconds: 9, startedAt: null)], isRunning: false);
+
+        var merged = StateMerge.Merge(baseState, local, remote, preferLocalRuntime: false);
+
+        Assert.False(merged.IsRunning);
+        var unit = Assert.Single(merged.Units);
+        Assert.Equal("Local", unit.Name); // unrelated local edit preserved
+        Assert.Equal(9, unit.AccumulatedSeconds);
+        Assert.Null(unit.StartedAt);
+    }
+
+    [Fact]
+    public void Merge_BaseRunning_LocalStoppedDirty_RemoteRunningUnchanged_PrefersLocalRuntime()
+    {
+        var baseState = State([Unit(IdA, name: "Base", accumulatedSeconds: 5, startedAt: T0)], isRunning: true);
+        var local = State([Unit(IdA, name: "Base", accumulatedSeconds: 12, startedAt: null)], isRunning: false);
+        var remote = State([Unit(IdA, name: "Remote", accumulatedSeconds: 5, startedAt: T0)], isRunning: true);
+
+        var merged = StateMerge.Merge(baseState, local, remote, preferLocalRuntime: true);
+
+        Assert.False(merged.IsRunning);
+        var unit = Assert.Single(merged.Units);
+        Assert.Equal("Remote", unit.Name);
+        Assert.Equal(12, unit.AccumulatedSeconds);
+        Assert.Null(unit.StartedAt);
+    }
+
+    [Fact]
     public void Merge_Order_BaseOrderThenNewIdsSortedLowercase()
     {
         var baseState = State([Unit(IdC, "C"), Unit(IdA, "A")]);

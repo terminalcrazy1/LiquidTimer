@@ -504,20 +504,15 @@ public class SyncUpgradeTests
     }
 
     [Fact]
-    public async Task StreamConnected_NoPeriodicPollGets()
+    public async Task StreamConnected_StillSafetyPollsEachInterval()
     {
         var config = Config();
         config.LastRemoteUpdatedAt = 100;
         using var h = new Harness(config);
-        BlockingStream? stream = null;
         h.Handler.Responder = (request, _) =>
         {
             if (IsAuthSignUp(request)) return SignUpResponse();
-            if (IsSse(request))
-            {
-                stream = new BlockingStream();
-                return StreamResponse(stream);
-            }
+            if (IsSse(request)) return StreamResponse(new BlockingStream());
             if (IsDocGet(request))
             {
                 return Json(HttpStatusCode.OK, RemoteJson(100, RemoteState("Stable"), changedAt: 100), "\"etag-1\"");
@@ -529,19 +524,24 @@ public class SyncUpgradeTests
         await h.Handler.WaitForRequestCountAsync(IsSseRecord, 1);
         await WaitUntilAsync(() => h.Service.IsStreamConnected);
         await WaitUntilAsync(() => h.Handler.Requests.Count(IsDocGetRecord) >= 1);
+        await WaitUntilAsync(() => h.Service.Status.Kind == SyncStatusKind.Synced);
         await h.Delay.WaitForRequestAsync(Poll, 1);
-        var getsBefore = h.Handler.Requests.Count(IsDocGetRecord);
+        Assert.Equal(1, h.Handler.Requests.Count(IsDocGetRecord));
+
+        // Connected stream no longer suppresses the 10s safety poll.
+        h.Delay.Release(Poll);
+        await h.Handler.WaitForRequestCountAsync(IsDocGetRecord, 2);
+        await h.Delay.WaitForRequestAsync(Poll, 2);
 
         h.Delay.Release(Poll);
-        await h.Delay.WaitForRequestAsync(Poll, 2);
-        h.Delay.Release(Poll);
+        await h.Handler.WaitForRequestCountAsync(IsDocGetRecord, 3);
         await h.Delay.WaitForRequestAsync(Poll, 3);
 
-        Assert.Equal(getsBefore, h.Handler.Requests.Count(IsDocGetRecord));
+        Assert.Equal(3, h.Handler.Requests.Count(IsDocGetRecord));
     }
 
     [Fact]
-    public async Task PollFallback_PollsOnlyWhenStreamUnavailable()
+    public async Task Polling_PollsWhenStreamUnavailable()
     {
         var config = Config();
         config.LastRemoteUpdatedAt = 100;

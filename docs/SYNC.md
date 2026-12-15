@@ -106,7 +106,7 @@ with `Accept: text/event-stream`. `put` and `patch` events do not apply the payl
 
 The stream reconnects on EOF or error with backoff: 1s, 2s, 5s, 10s, then 30s cap. Backoff resets on connect or on an event. A 401 refreshes the token and re-signs once. When the ID token nears expiry (`expires` minus 60s), the app closes the stream and reconnects. A watchdog treats a stream silent for about 75 seconds as dead. The stream stops on disable, background, inactive, and dispose.
 
-When the stream is not connected, the app falls back to a 10 second poll while sync is enabled and active. There are no periodic GETs while the stream is connected. "Sync Now" still runs a cycle on demand.
+A 10 second safety poll runs the whole time sync is enabled and the app is active, whether or not the stream is connected. The stream stays the fast path, but a connected stream can still miss or stall events, so the poll catches them. Both stop when sync is disabled or the app is not active. "Sync Now" still runs a cycle on demand.
 
 ## Sync algorithm
 
@@ -119,7 +119,7 @@ Every sync runs the same pull-merge-push cycle against a persisted base snapshot
 5. If the remote `deviceId` is the app's own, it records the revision, ETag, and base snapshot but never applies or merges the payload. This handles an echo of the app's own write. Pending local changes are still pushed; a clean legacy document is promoted to schema `2`.
 6. Otherwise it merges base, local snapshot, and remote state. The local state and dirty metadata are snapshotted before the fetch, and a local save that races the fetch re-runs the cycle once with a fresh snapshot.
 7. If the local state is clean, the app adopts the merged state. If the merge differs from the remote state, or the remote was legacy schema `1`, it pushes the merged state conditionally with the remote `changedAt`.
-8. If the local state is dirty and the remote is newer, the app merges remote changes into local and pushes the merged state conditionally with `If-Match: <etag>`, using `max(local dirtyAt, remote changedAt)` as `changedAt`. The merge prefers the local runtime when `local dirtyAt >= remote changedAt`, otherwise the remote runtime. There is no `changedAt`/`deviceId` winner race.
+8. If the local state is dirty and the remote is newer, the app merges remote changes into local and pushes the merged state conditionally with `If-Match: <etag>`, using `max(local dirtyAt, remote changedAt)` as `changedAt`. The merge picks the preferred runtime by comparing each side with the base snapshot (see the runtime rule under [Three-way state merge](#three-way-state-merge)). There is no `changedAt`/`deviceId` winner race.
 9. On HTTP 412 the app re-pulls once and retries. A second 412 reports a conflict error.
 
 ### Three-way state merge
@@ -129,7 +129,13 @@ The merge is deterministic and shared between iOS `SyncManager.mergeStates` and 
 - **History:** union of remote and local entries by lowercase `id`. Remote entries win duplicate ids. Entries sort by `periodEnd` ascending, then lowercase `id` ascending, and the newest 1000 are kept (`HistoryLimit`).
 - **Timer units:** resolved by id over base, local, and remote. If only one side changed a field from base, that change is kept. If both sides changed the same field, or the field is new, remote wins. If local deleted the unit, remote's copy wins; if remote deleted it, the deletion wins.
 - **Scalars (`soundEnabled`, `hasSeeded`):** the same field pick. A side that differs from base wins; if both differ, remote wins.
-- **Runtime (`isRunning`, plus each unit's `accumulatedSeconds` and `startedAt`):** taken as one coherent set from the preferred side instead of per field. The remote side is preferred when the local state is clean. When the local state is dirty, the local side is preferred if `local dirtyAt >= remote changedAt`; otherwise the remote side. If the preferred side has no copy of a unit, the other side's runtime is used for that unit.
+- **Runtime (`isRunning`, plus each unit's `accumulatedSeconds` and `startedAt`):** taken as one coherent set from the preferred side instead of per field. A clean local state prefers the remote side. A dirty local state compares runtime against the base snapshot, where runtime equality means the same `isRunning` and the same per-unit `accumulatedSeconds` and `startedAt`, ignoring idle zero units (0 seconds and no `startedAt`):
+  - If only local runtime differs from base, local is preferred.
+  - If only remote runtime differs from base, remote is preferred.
+  - If both differ from base, local is preferred when `local dirtyAt >= remote changedAt`; otherwise remote is preferred.
+  - If there is no base snapshot, the timestamp comparison alone decides.
+
+  Because only runtime counts toward this comparison, an unrelated local edit (name, history, settings) no longer makes local runtime win, so a Stop on another device is not overwritten. If the preferred side has no copy of a unit, the other side's runtime is used for that unit.
 - **Stopped invariant:** when the merged `isRunning` is false, every unit's `startedAt` is cleared. This stops a stale or missing base from reviving a stopped timer. On both apps, `TimerStore` counts `startedAt` toward elapsed only while `isRunning` is true, and `applyRemote` clears `startedAt` on any stopped snapshot it applies.
 - **Unit order:** when a base exists, units follow base order and units new since base sort by lowercase id. Without a base, local units keep their order, then remote-only units follow.
 
@@ -138,7 +144,7 @@ An own echo or a remote already matching the merged state does not trigger an ex
 ### When sync runs
 
 - Every local save marks the state dirty, persists `dirty` and `dirtyAtMs`, and schedules a coalesced sync after about 50ms. If a cycle is already running, a pending flag runs one more cycle after it.
-- While sync is enabled and the app is active, the app keeps an SSE stream open. The 10 second fallback poll runs only when the stream is not connected. Both stop when sync is disabled or the app goes to the background.
+- While sync is enabled and the app is active, the app keeps an SSE stream open and runs the 10 second safety poll. SSE is the fast path; the poll is the backstop. Both stop when sync is disabled or the app goes to the background.
 - The app flushes pending changes when it goes to the background: an iOS background task on iOS, a window-deactivated flush on desktop. Dirty state survives suspension.
 - Sync also runs on launch and when the app returns to the foreground, which also restarts the stream.
 - "Sync Now" runs a cycle on demand.
