@@ -438,6 +438,151 @@ public class SyncServiceTests
         Assert.Equal(root.GetProperty("updatedAt").GetInt64(), h.ConfigStore.Load().LastRemoteUpdatedAt);
     }
 
+    private static AppState RunningRemoteFromLocal(AppState local, string unitName, double accumulatedSeconds, DateTimeOffset startedAt)
+    {
+        var source = local.Units[0];
+        return new AppState
+        {
+            HasSeeded = true,
+            SoundEnabled = true,
+            IsRunning = true,
+            History = [],
+            Units =
+            [
+                new TimerUnit
+                {
+                    Id = source.Id,
+                    Name = source.Name,
+                    Kind = source.Kind,
+                    TargetSeconds = source.TargetSeconds,
+                    AccumulatedSeconds = accumulatedSeconds,
+                    StartedAt = startedAt,
+                    CycleStart = source.CycleStart,
+                    ResetRule = ResetRule.None(),
+                    AlarmFired = false,
+                    IsEnabled = true,
+                    PairID = source.PairID,
+                },
+            ],
+        };
+    }
+
+    [Fact]
+    public async Task Pull_DirtyLocalStop_NewerThanRemoteRunning_PushesStoppedWithoutStartedAt()
+    {
+        using var h = new Harness();
+        h.NowMs += 1000;
+        var unitId = h.Store.State.Units[0].Id;
+        h.Store.SetEnabled(unitId, true);
+        h.NowMs += 1000;
+        h.Store.Start();
+        h.NowMs += 5000;
+        h.Store.Stop();
+        var dirtyAt = h.NowMs;
+        var localElapsed = h.Store.State.Units[0].AccumulatedSeconds;
+        Assert.False(h.Store.State.IsRunning);
+        Assert.Equal(5, localElapsed);
+
+        var remoteState = RunningRemoteFromLocal(h.Store.State, "Remote Running", 1, T0);
+        var remoteChangedAt = dirtyAt - 1000;
+        h.Handler.Responder = (request, _) =>
+        {
+            if (IsAuthSignUp(request)) return SignUpResponse();
+            if (IsDocGet(request))
+            {
+                return Json(HttpStatusCode.OK, RemoteJson(dirtyAt + 1, remoteState, changedAt: remoteChangedAt), "\"etag-r\"");
+            }
+            if (IsDocPut(request)) return Json(HttpStatusCode.OK, "{}", "\"etag-pushed\"");
+            return new HttpResponseMessage(HttpStatusCode.NotImplemented);
+        };
+
+        await h.Service.PullAsync();
+
+        Assert.Equal(SyncStatusKind.Synced, h.Service.Status.Kind);
+        var put = h.Handler.Requests.Single(r => r.Method == "PUT");
+        var root = JsonDocument.Parse(put.Body).RootElement;
+        Assert.False(root.GetProperty("state").GetProperty("isRunning").GetBoolean());
+        var pushedUnit = root.GetProperty("state").GetProperty("units").EnumerateArray()
+            .Single(u => u.GetProperty("name").GetString() == "Screen Time");
+        Assert.False(pushedUnit.TryGetProperty("startedAt", out _));
+        Assert.Equal(localElapsed, pushedUnit.GetProperty("accumulatedSeconds").GetDouble());
+        Assert.Equal(dirtyAt, root.GetProperty("changedAt").GetInt64());
+        Assert.False(h.Store.State.IsRunning);
+        Assert.All(h.Store.State.Units, u => Assert.Null(u.StartedAt));
+    }
+
+    [Fact]
+    public async Task Pull_DirtyLocalStop_OlderThanRemoteRunning_RemoteRuntimeWins()
+    {
+        using var h = new Harness();
+        h.NowMs += 1000;
+        var unitId = h.Store.State.Units[0].Id;
+        h.Store.SetEnabled(unitId, true);
+        h.NowMs += 1000;
+        h.Store.Start();
+        h.NowMs += 5000;
+        h.Store.Stop();
+        var dirtyAt = h.NowMs;
+
+        var remoteStartedAt = T0.AddSeconds(30);
+        var remoteState = RunningRemoteFromLocal(h.Store.State, "Remote Running", 9, remoteStartedAt);
+        var remoteChangedAt = dirtyAt + 1000;
+        h.Handler.Responder = (request, _) =>
+        {
+            if (IsAuthSignUp(request)) return SignUpResponse();
+            if (IsDocGet(request))
+            {
+                return Json(
+                    HttpStatusCode.OK,
+                    RemoteJson(dirtyAt + 2000, remoteState, changedAt: remoteChangedAt),
+                    "\"etag-r\"");
+            }
+            if (IsDocPut(request)) return Json(HttpStatusCode.OK, "{}", "\"etag-pushed\"");
+            return new HttpResponseMessage(HttpStatusCode.NotImplemented);
+        };
+
+        await h.Service.PullAsync();
+
+        Assert.Equal(SyncStatusKind.Synced, h.Service.Status.Kind);
+        var put = h.Handler.Requests.Single(r => r.Method == "PUT");
+        var root = JsonDocument.Parse(put.Body).RootElement;
+        Assert.True(root.GetProperty("state").GetProperty("isRunning").GetBoolean());
+        var pushedUnit = root.GetProperty("state").GetProperty("units").EnumerateArray()
+            .Single(u => u.GetProperty("name").GetString() == "Screen Time");
+        Assert.True(pushedUnit.TryGetProperty("startedAt", out _));
+        Assert.Equal(9, pushedUnit.GetProperty("accumulatedSeconds").GetDouble());
+        Assert.Equal(remoteChangedAt, root.GetProperty("changedAt").GetInt64());
+        Assert.True(h.Store.State.IsRunning);
+        Assert.NotNull(h.Store.State.Units[0].StartedAt);
+    }
+
+    [Fact]
+    public void ApplyRemote_StoppedState_SanitizesStartedAtAndElapsedFreezes()
+    {
+        using var h = new Harness();
+        var staleUnit = new TimerUnit
+        {
+            Name = "Stale",
+            Kind = TimerKind.StandaloneUp,
+            TargetSeconds = 500,
+            AccumulatedSeconds = 3,
+            StartedAt = T0,
+            CycleStart = T0,
+            ResetRule = ResetRule.None(),
+        };
+
+        h.Store.ApplyRemote(new AppState
+        {
+            HasSeeded = true,
+            IsRunning = false,
+            Units = [staleUnit],
+        }, T0.AddSeconds(10));
+
+        var stored = h.Store.State.Units[0];
+        Assert.Null(stored.StartedAt);
+        Assert.Equal(3, h.Store.Elapsed(staleUnit, T0.AddSeconds(100)));
+    }
+
     [Fact]
     public async Task Pull_DirtyLocal_RemoteOlderThanDirtyAt_ConditionalPutWithIfMatch()
     {

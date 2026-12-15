@@ -80,7 +80,14 @@ final class TimerStore: ObservableObject {
     func applyRemote(state newState: AppState) {
         isApplyingRemote = true
         defer { isApplyingRemote = false }
-        state = newState
+        var sanitized = newState
+        if !sanitized.isRunning {
+            // Sanitize legacy/inconsistent remote snapshots: a stopped state never ticks.
+            for index in sanitized.units.indices {
+                sanitized.units[index].startedAt = nil
+            }
+        }
+        state = sanitized
         save()
         rescheduleNotifications()
         tick(now: Date())
@@ -125,7 +132,7 @@ final class TimerStore: ObservableObject {
 
     func elapsed(for unit: TimerUnit, at date: Date) -> Double {
         let delta: Double
-        if let startedAt = unit.startedAt {
+        if state.isRunning, let startedAt = unit.startedAt {
             delta = max(0, date.timeIntervalSince(startedAt))
         } else {
             delta = 0

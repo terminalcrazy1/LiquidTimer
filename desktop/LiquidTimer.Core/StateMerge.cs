@@ -4,11 +4,13 @@ namespace LiquidTimer.Core;
 /// Deterministic three-way state merge shared with iOS SyncManager.mergeStates.
 /// History is the remote-primary union of both histories; units are resolved by id over
 /// base/local/remote with field-wise conflict resolution (remote wins ties/new conflicts);
-/// scalars use the same field pick. Output ordering is deterministic and inputs are not mutated.
+/// scalars use the same field pick. Runtime (global isRunning plus per-unit accumulated
+/// seconds/startedAt) is applied coherently from the preferred side, and a stopped result
+/// never carries startedAt. Output ordering is deterministic and inputs are not mutated.
 /// </summary>
 public static class StateMerge
 {
-    public static AppState Merge(AppState? baseState, AppState local, AppState remote)
+    public static AppState Merge(AppState? baseState, AppState local, AppState remote, bool preferLocalRuntime = false)
     {
         var baseUnits = UnitsById(baseState?.Units);
         var localUnits = UnitsById(local.Units);
@@ -41,12 +43,40 @@ public static class StateMerge
             }
         }
 
+        // Runtime fields are applied as one coherent set from the preferred side; if that
+        // side lacks a unit, fall back to the other side's runtime for that unit.
+        var isRunning = preferLocalRuntime ? local.IsRunning : remote.IsRunning;
+        var runtimeUnits = preferLocalRuntime ? localUnits : remoteUnits;
+        var fallbackRuntimeUnits = preferLocalRuntime ? remoteUnits : localUnits;
+        foreach (var key in resolved.Keys)
+        {
+            var merged = resolved[key];
+            TimerUnit? runtimeSource = null;
+            if (runtimeUnits.TryGetValue(key, out var chosen) && chosen is not null)
+            {
+                runtimeSource = chosen;
+            }
+            else if (fallbackRuntimeUnits.TryGetValue(key, out var other) && other is not null)
+            {
+                runtimeSource = other;
+            }
+            if (runtimeSource is not null)
+            {
+                merged.AccumulatedSeconds = runtimeSource.AccumulatedSeconds;
+                merged.StartedAt = runtimeSource.StartedAt;
+            }
+            if (!isRunning)
+            {
+                merged.StartedAt = null;
+            }
+        }
+
         var hasBase = baseState is not null;
         return new AppState
         {
             Units = OrderUnits(baseState, local, remote, resolved),
             History = HistoryMerge.Merge(remote.History, local.History),
-            IsRunning = Pick(hasBase, baseState?.IsRunning ?? false, local.IsRunning, remote.IsRunning),
+            IsRunning = isRunning,
             SoundEnabled = Pick(hasBase, baseState?.SoundEnabled ?? true, local.SoundEnabled, remote.SoundEnabled),
             HasSeeded = Pick(hasBase, baseState?.HasSeeded ?? false, local.HasSeeded, remote.HasSeeded),
         };

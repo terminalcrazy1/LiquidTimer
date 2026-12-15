@@ -57,6 +57,10 @@ public class TimerStoreTests
             CycleStart = T0,
         };
         Assert.Equal(10, store.Elapsed(unit, T0), 6);
+        // Stopped state freezes elapsed even if startedAt is present.
+        Assert.Equal(10, store.Elapsed(unit, T0.AddSeconds(30)), 6);
+
+        store.ApplyRemote(new AppState { HasSeeded = true, IsRunning = true }, T0);
         Assert.Equal(40, store.Elapsed(unit, T0.AddSeconds(30)), 6);
         Assert.Equal(60, store.Remaining(unit, T0.AddSeconds(30)), 6);
         // Before start, delta clamps at 0.

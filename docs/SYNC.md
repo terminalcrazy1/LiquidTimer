@@ -79,7 +79,7 @@ The document body is an envelope:
 
 - `schema` is `2` for every push. Clients also accept legacy schema `1` documents and promote them to `2` with a conditional push. Any other value is rejected with `Unsupported sync schema <N>`. Older clients that only accept schema `1` reject schema `2` documents.
 - `updatedAt` is milliseconds since the Unix epoch. It is the revision of the push: a push never reuses an older value; it uses now, or the last known remote value plus one.
-- `changedAt` is milliseconds since the Unix epoch of when the local state last changed. A clean initial push with no local change sends `0`. Envelopes from older app versions have no `changedAt`; the app falls back to `updatedAt` for those. `changedAt` is kept in the envelope but no longer decides conflicts.
+- `changedAt` is milliseconds since the Unix epoch of when the local state last changed. A clean initial push with no local change sends `0`. Envelopes from older app versions have no `changedAt`; the app falls back to `updatedAt` for those. It does not pick a whole-state winner. It is compared with the local dirty timestamp to choose which side's runtime state wins.
 - `deviceId` is the app's own UUID, generated once per install. It lets the app recognize its own writes.
 - `state` is the whole `AppState`, identical in shape on both apps.
 
@@ -119,7 +119,7 @@ Every sync runs the same pull-merge-push cycle against a persisted base snapshot
 5. If the remote `deviceId` is the app's own, it records the revision, ETag, and base snapshot but never applies or merges the payload. This handles an echo of the app's own write. Pending local changes are still pushed; a clean legacy document is promoted to schema `2`.
 6. Otherwise it merges base, local snapshot, and remote state. The local state and dirty metadata are snapshotted before the fetch, and a local save that races the fetch re-runs the cycle once with a fresh snapshot.
 7. If the local state is clean, the app adopts the merged state. If the merge differs from the remote state, or the remote was legacy schema `1`, it pushes the merged state conditionally with the remote `changedAt`.
-8. If the local state is dirty and the remote is newer, the app merges remote changes into local and pushes the merged state conditionally with `If-Match: <etag>`, using `max(local dirtyAt, remote changedAt)` as `changedAt`. There is no `changedAt`/`deviceId` winner race.
+8. If the local state is dirty and the remote is newer, the app merges remote changes into local and pushes the merged state conditionally with `If-Match: <etag>`, using `max(local dirtyAt, remote changedAt)` as `changedAt`. The merge prefers the local runtime when `local dirtyAt >= remote changedAt`, otherwise the remote runtime. There is no `changedAt`/`deviceId` winner race.
 9. On HTTP 412 the app re-pulls once and retries. A second 412 reports a conflict error.
 
 ### Three-way state merge
@@ -128,7 +128,9 @@ The merge is deterministic and shared between iOS `SyncManager.mergeStates` and 
 
 - **History:** union of remote and local entries by lowercase `id`. Remote entries win duplicate ids. Entries sort by `periodEnd` ascending, then lowercase `id` ascending, and the newest 1000 are kept (`HistoryLimit`).
 - **Timer units:** resolved by id over base, local, and remote. If only one side changed a field from base, that change is kept. If both sides changed the same field, or the field is new, remote wins. If local deleted the unit, remote's copy wins; if remote deleted it, the deletion wins.
-- **Scalars (`isRunning`, `soundEnabled`, `hasSeeded`):** the same field pick. A side that differs from base wins; if both differ, remote wins.
+- **Scalars (`soundEnabled`, `hasSeeded`):** the same field pick. A side that differs from base wins; if both differ, remote wins.
+- **Runtime (`isRunning`, plus each unit's `accumulatedSeconds` and `startedAt`):** taken as one coherent set from the preferred side instead of per field. The remote side is preferred when the local state is clean. When the local state is dirty, the local side is preferred if `local dirtyAt >= remote changedAt`; otherwise the remote side. If the preferred side has no copy of a unit, the other side's runtime is used for that unit.
+- **Stopped invariant:** when the merged `isRunning` is false, every unit's `startedAt` is cleared. This stops a stale or missing base from reviving a stopped timer. On both apps, `TimerStore` counts `startedAt` toward elapsed only while `isRunning` is true, and `applyRemote` clears `startedAt` on any stopped snapshot it applies.
 - **Unit order:** when a base exists, units follow base order and units new since base sort by lowercase id. Without a base, local units keep their order, then remote-only units follow.
 
 An own echo or a remote already matching the merged state does not trigger an extra push, so merges do not loop.
@@ -161,7 +163,8 @@ Each device keeps its own `deviceId`, refresh token, last remote `updatedAt`, la
 
 ## Limitations
 
-- Concurrent edits to the same timer field or scalar resolve to the remote value. Edits to different fields survive, and edits to different timers survive.
+- Concurrent edits to the same non-runtime timer field or scalar resolve to the remote value. Edits to different fields survive, and edits to different timers survive. Runtime state (`isRunning`, `accumulatedSeconds`, `startedAt`) comes whole from one side, so a concurrent Start on one device and Stop on the other can still flip which runtime survives.
+- There is no running-control lock or first-join guard yet. A device that syncs into a shared running session adopts the merged runtime, and nothing prevents two devices from issuing Start or Stop at the same moment.
 - History entries are merged by `id`, so entries from concurrent edits are not dropped. Remote copies win duplicate ids and the merged list keeps the newest 1000.
 - Dirty state persists across restarts, so an edit made while offline is pushed once the app syncs again.
 - The sync code is a shared secret. Anyone with the code, the database URL, and the API key can read and write the document.

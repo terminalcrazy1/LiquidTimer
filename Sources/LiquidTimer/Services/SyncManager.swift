@@ -911,7 +911,13 @@ final class SyncManager: ObservableObject {
             localSnapshot = store.state
         }
 
-        let merged = Self.mergeStates(base: lastSyncedState, local: localSnapshot, remote: remote.state)
+        let preferLocalRuntime = snapshotWasDirty && snapshotDirtyAt >= remoteChangedAt
+        let merged = Self.mergeStates(
+            base: lastSyncedState,
+            local: localSnapshot,
+            remote: remote.state,
+            preferLocalRuntime: preferLocalRuntime
+        )
 
         if !snapshotWasDirty {
             if !Self.statesEqual(merged, remote.state) || remote.schema == Self.legacySchema {
@@ -1013,8 +1019,15 @@ final class SyncManager: ObservableObject {
     /// Deterministic three-way merge shared with desktop StateMerge.Merge.
     /// History is the remote-primary union; units are resolved over base/local/remote by id
     /// with field-wise conflict resolution (remote wins ties/new conflicts); scalars use the
-    /// same field pick. Output ordering is deterministic and inputs are not mutated.
-    nonisolated static func mergeStates(base: AppState?, local: AppState, remote: AppState) -> AppState {
+    /// same field pick. Runtime (global isRunning plus per-unit accumulatedSeconds/startedAt)
+    /// is applied coherently from the preferred side, and a stopped result never carries
+    /// startedAt. Output ordering is deterministic and inputs are not mutated.
+    nonisolated static func mergeStates(
+        base: AppState?,
+        local: AppState,
+        remote: AppState,
+        preferLocalRuntime: Bool = false
+    ) -> AppState {
         var baseUnits: [String: TimerUnit] = [:]
         var localUnits: [String: TimerUnit] = [:]
         var remoteUnits: [String: TimerUnit] = [:]
@@ -1043,17 +1056,29 @@ final class SyncManager: ObservableObject {
             }
         }
 
+        // Runtime fields are applied as one coherent set from the preferred side; if that
+        // side lacks a unit, fall back to the other side's runtime for that unit.
+        let isRunning = preferLocalRuntime ? local.isRunning : remote.isRunning
+        let runtimeUnits = preferLocalRuntime ? localUnits : remoteUnits
+        let fallbackRuntimeUnits = preferLocalRuntime ? remoteUnits : localUnits
+        for key in resolved.keys {
+            guard var merged = resolved[key] else { continue }
+            if let runtimeSource = runtimeUnits[key] ?? fallbackRuntimeUnits[key] {
+                merged.accumulatedSeconds = runtimeSource.accumulatedSeconds
+                merged.startedAt = runtimeSource.startedAt
+            }
+            if !isRunning {
+                merged.startedAt = nil
+            }
+            resolved[key] = merged
+        }
+
         let units = orderUnits(base: base, local: local, remote: remote, resolved: resolved)
         let hasBase = base != nil
         return AppState(
             units: units,
             history: mergeHistory(primary: remote.history, secondary: local.history),
-            isRunning: pickField(
-                hasBase: hasBase,
-                base: base?.isRunning ?? false,
-                local: local.isRunning,
-                remote: remote.isRunning
-            ),
+            isRunning: isRunning,
             soundEnabled: pickField(
                 hasBase: hasBase,
                 base: base?.soundEnabled ?? true,

@@ -87,7 +87,7 @@ ISCC.exe desktop/installer/LiquidTimer.iss
 
 Then run `desktop/artifacts/installer/LiquidTimer-Setup.exe`.
 
-The installer puts the app in `%LOCALAPPDATA%\Programs\LiquidTimer` for the current user, so it needs no admin rights. It adds a Start Menu shortcut and an optional Desktop shortcut (unchecked by default), plus an entry under Apps & Features. Uninstalling removes the app and shortcuts but keeps your data in `%LOCALAPPDATA%\LiquidTimer` (`state.json` and `sync.json`).
+The installer puts the app in `%LOCALAPPDATA%\Programs\LiquidTimer` for the current user, so it needs no admin rights. It adds a Start Menu shortcut and an optional Desktop shortcut (unchecked by default), plus an entry under Apps & Features. Running the installer again over an existing install upgrades it in place: it keeps the same AppId and folder, and closes the running app before replacing files. Uninstalling removes the app and shortcuts but keeps your data in `%LOCALAPPDATA%\LiquidTimer` (`state.json` and `sync.json`).
 
 The installer is not code-signed, so Windows SmartScreen may warn the first time you run it.
 
@@ -100,6 +100,7 @@ Every sync runs the same pull-merge-push cycle against a persisted base snapshot
 - Timer fields merge per field. If only one side changed a field, that change is kept. If both changed the same field, or local deleted a timer that the remote still has, the remote wins. A remote deletion wins.
 - History entries merge by `id` as a union, with remote copies winning duplicate ids.
 - Setting changes resolve per field the same way: a side that differs from base wins, and the remote breaks a tie.
+- Running state (`isRunning` plus each timer's accumulated seconds and start timestamp) moves as one block, not per field. A clean local state takes the remote running state. A dirty local state keeps its own when its dirty time is at least the remote `changedAt`; otherwise it takes the remote one. If the merged state is stopped, every timer's start timestamp is cleared.
 
 Both apps write schema `2` documents. They accept legacy schema `1` documents and promote them to `2`, and reject any other schema.
 
@@ -201,7 +202,7 @@ The job installs XcodeGen, runs `xcodegen generate`, builds the `LiquidTimer` sc
 
 Desktop:
 
-- `dotnet test desktop/LiquidTimer.Core.Tests/LiquidTimer.Core.Tests.csproj -c Release` — 115 tests pass.
+- `dotnet test desktop/LiquidTimer.Core.Tests/LiquidTimer.Core.Tests.csproj -c Release` — 122 tests pass.
 - `dotnet build desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj -c Release` — builds clean with the embedded `AppIcon.ico`.
 - The Release executable was launched locally on Windows 11 and opened a window.
 - The self-contained publish and the Inno Setup installer were built locally. A silent install put the exe and `Assets/alarm.wav` in `%LOCALAPPDATA%\Programs\LiquidTimer`, added the Start Menu shortcut, and launched. A silent uninstall removed the install folder and shortcut and left `%LOCALAPPDATA%\LiquidTimer\state.json` in place.

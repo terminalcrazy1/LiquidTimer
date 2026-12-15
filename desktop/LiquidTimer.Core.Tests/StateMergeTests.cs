@@ -18,14 +18,16 @@ public class StateMergeTests
         string id,
         string name = "Unit",
         bool isEnabled = false,
-        double targetSeconds = 100) => new()
+        double targetSeconds = 100,
+        double accumulatedSeconds = 0,
+        DateTimeOffset? startedAt = null) => new()
     {
         Id = Guid.Parse(id),
         Name = name,
         Kind = TimerKind.StandaloneUp,
         TargetSeconds = targetSeconds,
-        AccumulatedSeconds = 0,
-        StartedAt = null,
+        AccumulatedSeconds = accumulatedSeconds,
+        StartedAt = startedAt,
         CycleStart = T0,
         ResetRule = ResetRule.None(),
         AlarmFired = false,
@@ -139,6 +141,68 @@ public class StateMergeTests
         Assert.True(merged.IsRunning); // both changed same -> kept
         Assert.False(merged.SoundEnabled); // local changed, remote == base -> local wins
         Assert.False(merged.HasSeeded); // remote changed, local == base -> remote wins
+    }
+
+    [Fact]
+    public void Merge_BaseNil_LocalStoppedRemoteRunning_PreferLocalRuntime_Stops()
+    {
+        var local = State([Unit(IdA, isEnabled: true, accumulatedSeconds: 42)], isRunning: false);
+        var remote = State([Unit(IdA, isEnabled: true, accumulatedSeconds: 5, startedAt: T0)], isRunning: true);
+
+        var merged = StateMerge.Merge(null, local, remote, preferLocalRuntime: true);
+
+        Assert.False(merged.IsRunning);
+        var unit = Assert.Single(merged.Units);
+        Assert.Null(unit.StartedAt);
+        Assert.Equal(42, unit.AccumulatedSeconds);
+    }
+
+    [Fact]
+    public void Merge_BaseNil_PreferLocalRuntimeFalse_RemoteRuntimeWins()
+    {
+        var local = State([Unit(IdA, isEnabled: true, accumulatedSeconds: 42)], isRunning: false);
+        var remote = State([Unit(IdA, isEnabled: true, accumulatedSeconds: 5, startedAt: T0)], isRunning: true);
+
+        var merged = StateMerge.Merge(null, local, remote);
+
+        Assert.True(merged.IsRunning);
+        var unit = Assert.Single(merged.Units);
+        Assert.Equal(T0, unit.StartedAt);
+        Assert.Equal(5, unit.AccumulatedSeconds);
+    }
+
+    [Fact]
+    public void Merge_StoppedResult_ClearsStartedAtOnAllUnits()
+    {
+        var local = State([Unit(IdA, isEnabled: true, accumulatedSeconds: 42, startedAt: T0)], isRunning: false);
+        var remote = State([Unit(IdA, isEnabled: true, accumulatedSeconds: 5, startedAt: T0)], isRunning: true);
+
+        var merged = StateMerge.Merge(null, local, remote, preferLocalRuntime: true);
+
+        Assert.False(merged.IsRunning);
+        Assert.All(merged.Units, u => Assert.Null(u.StartedAt));
+    }
+
+    [Fact]
+    public void Merge_RuntimeCoherent_FallbackForUnitMissingOnPreferredSide()
+    {
+        var local = State([Unit(IdA, isEnabled: true, accumulatedSeconds: 42)], isRunning: false);
+        var remote = State(
+        [
+            Unit(IdA, isEnabled: true, accumulatedSeconds: 5, startedAt: T0),
+            Unit(IdB, isEnabled: true, accumulatedSeconds: 7, startedAt: T0),
+        ],
+            isRunning: true);
+
+        var merged = StateMerge.Merge(null, local, remote, preferLocalRuntime: true);
+
+        Assert.False(merged.IsRunning);
+        var a = merged.Units.Single(u => u.Id == Guid.Parse(IdA));
+        Assert.Null(a.StartedAt);
+        Assert.Equal(42, a.AccumulatedSeconds);
+        var b = merged.Units.Single(u => u.Id == Guid.Parse(IdB));
+        Assert.Null(b.StartedAt);
+        Assert.Equal(7, b.AccumulatedSeconds);
     }
 
     [Fact]

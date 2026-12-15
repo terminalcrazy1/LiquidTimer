@@ -60,7 +60,7 @@ Seeding runs once when there are no units and `hasSeeded` is false. It creates a
 Elapsed time is always derived from the current date, never from a counter (`TimerStore.swift` timestamp helpers):
 
 ```text
-elapsed(at)   = accumulatedSeconds + max(0, at - startedAt)   when startedAt != nil
+elapsed(at)   = accumulatedSeconds + max(0, at - startedAt)   when isRunning and startedAt != nil
               = accumulatedSeconds                           otherwise
 remaining(at) = targetSeconds - elapsed(at)                  (no clamp)
 ```
@@ -181,8 +181,11 @@ Both clients sync a whole `AppState` snapshot through Firebase Realtime Database
 
 - State lives at `/sync/{code}.json`, read with GET and written with PUT. Push requests send `X-Firebase-ETag: true` and `If-Match` (`SyncManager.swift`, `SyncService.cs`).
 - Desktop handles an ETag mismatch (412) by re-pulling and retrying once (`SyncService.cs`). iOS reconciles ETag, snapshot state, and echo suppression in `pullAndReconcile` (`SyncManager.swift`).
-- Timers, settings, and `isRunning` are last-writer-wins on the whole state, ordered by the tuple `(changedAt, lowercase deviceId)`; the higher tuple wins, and equal `changedAt` goes to the lexicographically larger lowercase device id. Envelopes missing `changedAt` fall back to `updatedAt`. A clean local state always adopts a new remote revision; a dirty local state adopts the remote when the remote tuple is higher, otherwise sends a conditional PUT. A push with no local change sends `changedAt: 0`. A remote null result pushes the local snapshot, a pending dirty state is pushed even when the remote revision was already seen, and a client ignores its own echoed snapshot.
-- Both clients merge history instead of replacing it, using the same rules; desktop's helper is `HistoryMerge`. It takes the union of both entries lists by `HistoryEntry` id (lowercase UUID), keeps the primary copy on duplicate ids, sorts ascending by `periodEnd` then id, and keeps the newest 1000 (`HistoryLimit`). The schema does not change. In local-wins conflicts, remote history is merged into local state before the conditional PUT without touching the dirty snapshot. When remote wins or clean state is adopted, local history is merged into the remote state, and if local had extra entries the merged revision is pushed back with the effective remote `changedAt`, local device id, and monotonic `updatedAt`, without clearing a newer local dirty flag. An older dirty push merges remote history too, and when remote already has a superset there is no extra push. Snapshot guards keep concurrent local edits, and a raced remote-wins fetch re-pulls with a fresh snapshot in a bounded retry.
+- Every revision is merged three-way over base, local, and remote, never resolved by a whole-state winner. Timer unit fields and the `soundEnabled`/`hasSeeded` scalars pick per field: a side that differs from base wins, and a remote tie or new conflict wins (`StateMerge.cs:196-212`, `SyncManager.swift:1148-1158`). History merges by id as described below.
+- Runtime (`isRunning` plus each unit's `accumulatedSeconds` and `startedAt`) moves as one coherent set from the preferred side (`StateMerge.cs:46-72`, `SyncManager.swift:1022-1085`). A clean local state prefers the remote runtime. A dirty local state prefers the local runtime when `local dirtyAt >= remote changedAt`; otherwise the remote runtime (`SyncService.cs:890`, `SyncManager.swift:914`). If the preferred side lacks a unit, the other side supplies that unit's runtime. When the merged `isRunning` is false, every unit's `startedAt` is cleared.
+- The stopped invariant is enforced in the stores too: `TimerStore.Elapsed` counts `startedAt` only while `isRunning` is true (`TimerStore.cs:104-111`, `TimerStore.swift:135-136`), and `applyRemote` clears `startedAt` on a stopped snapshot (`TimerStore.swift:80-88`, `TimerStore.cs:677-716`). A missing or stale base can no longer overwrite a Stop with a remote running state.
+- A clean local state adopts the merged state when it differs from remote; a dirty local state merges remote changes into local and pushes conditionally. A push with no local change sends `changedAt: 0`. A remote null result pushes the local snapshot, a pending dirty state is pushed even when the remote revision was already seen, and a client ignores its own echoed snapshot.
+- Both clients merge history instead of replacing it, using the same rules; desktop's helper is `HistoryMerge`. It takes the union of both entries lists by `HistoryEntry` id (lowercase UUID), keeps the primary copy on duplicate ids, sorts ascending by `periodEnd` then id, and keeps the newest 1000 (`HistoryLimit`). The schema does not change. On a dirty local push, remote history is merged into local state before the conditional PUT without touching the dirty snapshot. When the local state is clean, local history is merged into the remote state, and if local had extra entries the merged revision is pushed back with the effective remote `changedAt`, local device id, and monotonic `updatedAt`, without clearing a newer local dirty flag. An older dirty push merges remote history too, and when remote already has a superset there is no extra push. Snapshot guards keep concurrent local edits, and a raced remote-wins fetch re-pulls with a fresh snapshot in a bounded retry.
 
 ### Transport, triggers, and background flush
 
@@ -200,7 +203,8 @@ Both clients sync a whole `AppState` snapshot through Firebase Realtime Database
 
 ### Limitations
 
-- Timer, settings, and `isRunning` conflicts are still whole-state LWW, so concurrent edits to those can overwrite each other. History entries are merged by id instead of dropped.
+- Concurrent edits to the same non-runtime timer field or scalar still resolve to the remote value. Runtime state is coherent per side, so a concurrent Start on one device and Stop on the other can still flip which runtime survives. History entries are merged by id instead of dropped.
+- There is no running-control lock and no first-join guard yet. Any device joining a shared running document adopts the merged runtime, and nothing serializes simultaneous Start or Stop presses across devices.
 - The sync code is a shared secret. With the prototype database rules in `docs/SYNC.md`, any anonymous-authenticated client that knows the code can read and write that path.
 - Config and refresh tokens are local only.
 
@@ -231,7 +235,7 @@ Both clients sync a whole `AppState` snapshot through Firebase Realtime Database
 
 ### Tests and CI
 
-- `desktop/LiquidTimer.Core.Tests` contains `TimerStoreTests`, `JsonParityTests`, `SyncServiceTests`, `SseParserTests`, `HistoryMergeTests`, and `SyncUpgradeTests`. The suite passes in Release.
+- `desktop/LiquidTimer.Core.Tests` contains `TimerStoreTests`, `JsonParityTests`, `SyncServiceTests`, `SseParserTests`, `HistoryMergeTests`, `StateMergeTests`, and `SyncUpgradeTests`. The suite passes in Release (122 tests), including the runtime merge and Stop cases.
 - `.github/workflows/desktop-build.yml` runs on `windows-latest`, sets up .NET `10.0.x`, tests the Core project, builds the WPF app in Release, and publishes self-contained win-x64. It locates Inno Setup (`ISCC.exe`) from a preinstalled path or installs it with Chocolatey, builds the installer, zips the publish folder, and uploads the `LiquidTimer-Installer` and `LiquidTimer-Portable-win-x64` artifacts (30-day retention).
 
 ## Concurrency
@@ -248,7 +252,7 @@ The iOS code targets Swift 6 with complete strict concurrency checking.
 What is confirmed:
 
 - Static review of all iOS source, model, view, resource, `project.yml`, and `ios-build.yml` files, plus the desktop source and sync implementations.
-- Desktop Core tests pass in Release across `TimerStoreTests`, `JsonParityTests`, `SyncServiceTests`, `SseParserTests`, `HistoryMergeTests`, and `SyncUpgradeTests`. The WPF Release build completes with no errors or warnings, and the desktop exe launch was verified locally on Windows 11.
+- Desktop Core tests pass in Release across `TimerStoreTests`, `JsonParityTests`, `SyncServiceTests`, `SseParserTests`, `HistoryMergeTests`, `StateMergeTests`, and `SyncUpgradeTests` (122 tests). The WPF Release build completes with no errors or warnings, and the desktop exe launch was verified locally on Windows 11.
 - The self-contained publish, ISCC build, silent install, launch, and silent uninstall were verified locally on Windows 11. Uninstall kept `%LOCALAPPDATA%\LiquidTimer\state.json`.
 - `.github/workflows/desktop-build.yml` is configured for `windows-latest` with .NET `10.0.x` to test Core, Release-build the WPF app, publish, build the installer, and upload artifacts.
 - Asset checks: icon PNG dimensions/color type from file bytes; `alarm.wav` has a RIFF WAVE header.

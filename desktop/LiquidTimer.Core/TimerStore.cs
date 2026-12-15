@@ -103,7 +103,7 @@ public sealed class TimerStore
 
     public double Elapsed(TimerUnit unit, DateTimeOffset at)
     {
-        var delta = unit.StartedAt is { } startedAt
+        var delta = State.IsRunning && unit.StartedAt is { } startedAt
             ? Math.Max(0, (at - startedAt).TotalSeconds)
             : 0;
         return unit.AccumulatedSeconds + delta;
@@ -680,6 +680,40 @@ public sealed class TimerStore
         _suppressLocalSave++;
         try
         {
+            // Sanitize legacy/inconsistent remote snapshots: a stopped state never ticks.
+            if (!incoming.IsRunning && incoming.Units.Any(u => u is not null && u.StartedAt is not null))
+            {
+                var units = new List<TimerUnit>(incoming.Units.Count);
+                foreach (var unit in incoming.Units)
+                {
+                    if (unit is null)
+                    {
+                        continue;
+                    }
+                    units.Add(new TimerUnit
+                    {
+                        Id = unit.Id,
+                        Name = unit.Name,
+                        Kind = unit.Kind,
+                        TargetSeconds = unit.TargetSeconds,
+                        AccumulatedSeconds = unit.AccumulatedSeconds,
+                        StartedAt = null,
+                        CycleStart = unit.CycleStart,
+                        ResetRule = unit.ResetRule ?? ResetRule.None(),
+                        AlarmFired = unit.AlarmFired,
+                        IsEnabled = unit.IsEnabled,
+                        PairID = unit.PairID,
+                    });
+                }
+                incoming = new AppState
+                {
+                    Units = units,
+                    History = incoming.History,
+                    IsRunning = incoming.IsRunning,
+                    SoundEnabled = incoming.SoundEnabled,
+                    HasSeeded = incoming.HasSeeded,
+                };
+            }
             State = incoming;
             Save(notifySync: false);
             var changed = CheckAlarms(at, trigger: true);

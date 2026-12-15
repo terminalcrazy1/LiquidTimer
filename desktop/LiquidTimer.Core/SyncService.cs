@@ -887,7 +887,8 @@ public sealed class SyncService : IDisposable
             localAtFetchStart = _store.State;
         }
 
-        var merged = StateMerge.Merge(Config.BaseState(), localAtFetchStart, env.State);
+        var preferLocalRuntime = wasDirtyAtFetchStart && dirtyAtFetchStart >= remoteChangedAt;
+        var merged = StateMerge.Merge(Config.BaseState(), localAtFetchStart, env.State, preferLocalRuntime);
 
         if (!wasDirtyAtFetchStart)
         {
