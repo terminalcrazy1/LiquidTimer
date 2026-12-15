@@ -17,7 +17,11 @@ targets:
     type: application
     platform: iOS
     sources:
-      - path: .
+      - path: App
+      - path: Models
+      - path: Services
+      - path: Views
+      - path: Resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.terminalcrazy1.LiquidTimer
