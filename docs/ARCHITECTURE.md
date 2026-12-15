@@ -30,7 +30,8 @@ Desktop files:
 | `desktop/LiquidTimer.Core/` | `net10.0` class library: `Models.cs`, `JsonCodec.cs`, `StateStorage.cs`, `TimerStore.cs`, `SyncService.cs`, `HistoryMerge.cs`, `SseParser.cs`. |
 | `desktop/LiquidTimer.Desktop/` | `net10.0-windows` WPF `WinExe` client: `App.xaml`, `App.xaml.cs`, `MainWindow.cs`, `Theming.cs`, `Ui.cs`, pages `TimersPage`/`HistoryPage`/`SettingsPage`, `Controls/TimerCard.cs`, dialogs `AdjustDialog.cs`/`TimerEditorDialog.cs`/`ConfirmDialog.cs`, and `Services/AlarmPlayer.cs`. |
 | `desktop/LiquidTimer.Core.Tests/` | xunit tests: `TimerStoreTests`, `JsonParityTests`, `SyncServiceTests`, `SseParserTests`, `HistoryMergeTests`, `SyncUpgradeTests`. |
-| `.github/workflows/desktop-build.yml` | Windows CI: tests Core, then Release builds the WPF app. |
+| `desktop/installer/LiquidTimer.iss` | Inno Setup 6 script that packages `desktop/artifacts/publish` into `LiquidTimer-Setup.exe`. |
+| `.github/workflows/desktop-build.yml` | Windows CI: tests Core, Release builds the WPF app, publishes self-contained win-x64, builds the installer, and uploads installer and portable zip artifacts. |
 | `docs/SYNC.md` | Firebase sync setup, database rules, and behavior. |
 
 ## Data model and persistence
@@ -218,10 +219,18 @@ Both clients sync a whole `AppState` snapshot through Firebase Realtime Database
 - `MainWindow` shows the alarm overlay and drives `AlarmPlayer` (`MainWindow.cs:225-259`). `AlarmPlayer` loops `alarm.wav` through winmm `PlaySound` and stops it (`Services/AlarmPlayer.cs:31-41`). The WPF csproj links the iOS resource as content (`desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj:4-6`, `desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj:20-24`).
 - Desktop sync details are in [Sync architecture](#sync-architecture) and `SyncService.cs`. `Models.cs:321-338` defines `SyncEnvelope`; `NextUpdatedAt` is defined in `SyncService.cs`, and `SyncService.cs` exposes the sync lock.
 
+### Packaging and installer
+
+- The build publishes a self-contained win-x64 Release build (`--self-contained true -p:PublishReadyToRun=true`) to `desktop/artifacts/publish`. That folder is gitignored.
+- `desktop/installer/LiquidTimer.iss` is an Inno Setup 6 script. It is unsigned and has a stable AppId GUID, app version 1.0.0, and 64-bit x64compatible mode.
+- The install is per-user (`PrivilegesRequired=lowest`) into `%LOCALAPPDATA%\Programs\LiquidTimer`. It creates a Start Menu shortcut, an optional Desktop shortcut (unchecked by default), and an Apps & Features uninstall entry. Uninstall removes the install folder and shortcuts but leaves `%LOCALAPPDATA%\LiquidTimer` (`state.json` and `sync.json`) alone.
+- Build locally with `ISCC.exe desktop/installer/LiquidTimer.iss` after publishing. The output is `desktop/artifacts/installer/LiquidTimer-Setup.exe`.
+- Because the installer is unsigned, SmartScreen may warn on other PCs.
+
 ### Tests and CI
 
 - `desktop/LiquidTimer.Core.Tests` contains `TimerStoreTests`, `JsonParityTests`, `SyncServiceTests`, `SseParserTests`, `HistoryMergeTests`, and `SyncUpgradeTests`. All 98 tests pass in Release.
-- `.github/workflows/desktop-build.yml` runs on `windows-latest`, sets up .NET `10.0.x`, tests the Core project, then builds the WPF app in Release.
+- `.github/workflows/desktop-build.yml` runs on `windows-latest`, sets up .NET `10.0.x`, tests the Core project, builds the WPF app in Release, and publishes self-contained win-x64. It locates Inno Setup (`ISCC.exe`) from a preinstalled path or installs it with Chocolatey, builds the installer, zips the publish folder, and uploads the `LiquidTimer-Installer` and `LiquidTimer-Portable-win-x64` artifacts (30-day retention).
 
 ## Concurrency
 
@@ -238,7 +247,8 @@ What is confirmed:
 
 - Static review of all iOS source, model, view, resource, `project.yml`, and `ios-build.yml` files, plus the desktop source and sync implementations.
 - Desktop Core tests pass in Release: 98 tests across `TimerStoreTests`, `JsonParityTests`, `SyncServiceTests`, `SseParserTests`, `HistoryMergeTests`, and `SyncUpgradeTests`. The WPF Release build completes with no errors or warnings, and the desktop exe launch was verified locally on Windows 11.
-- `.github/workflows/desktop-build.yml` is configured for `windows-latest` with .NET `10.0.x` to test Core and then Release-build the WPF app.
+- The self-contained publish, ISCC build, silent install, launch, and silent uninstall were verified locally on Windows 11. Uninstall kept `%LOCALAPPDATA%\LiquidTimer\state.json`.
+- `.github/workflows/desktop-build.yml` is configured for `windows-latest` with .NET `10.0.x` to test Core, Release-build the WPF app, publish, build the installer, and upload artifacts.
 - Asset checks: icon PNG dimensions/color type from file bytes; `alarm.wav` has a RIFF WAVE header.
 - No secrets are stored in the repo.
 

@@ -71,6 +71,26 @@ dotnet build desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj -c Release
 
 Then launch `desktop/LiquidTimer.Desktop/bin/Release/net10.0-windows/LiquidTimer.Desktop.exe`. For a debug run you can also use `dotnet run --project desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj`.
 
+### Install on Windows
+
+You can install a prebuilt copy instead of building from source:
+
+- Download `LiquidTimer-Setup.exe` from the `LiquidTimer-Installer` artifact on a successful Desktop Build workflow run, then run it.
+- Or grab `LiquidTimer-Portable-win-x64.zip` from the `LiquidTimer-Portable-win-x64` artifact and unzip it anywhere.
+
+To build the installer yourself, you need [Inno Setup 6](https://jrsoftware.org/isdl.php). From the repo root:
+
+```sh
+dotnet publish desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj -c Release -r win-x64 --self-contained true -p:PublishReadyToRun=true -o desktop/artifacts/publish
+ISCC.exe desktop/installer/LiquidTimer.iss
+```
+
+Then run `desktop/artifacts/installer/LiquidTimer-Setup.exe`.
+
+The installer puts the app in `%LOCALAPPDATA%\Programs\LiquidTimer` for the current user, so it needs no admin rights. It adds a Start Menu shortcut and an optional Desktop shortcut (unchecked by default), plus an entry under Apps & Features. Uninstalling removes the app and shortcuts but keeps your data in `%LOCALAPPDATA%\LiquidTimer` (`state.json` and `sync.json`).
+
+The installer is not code-signed, so Windows SmartScreen may warn the first time you run it.
+
 ## Sync
 
 Sync is optional and off by default. You supply a free Firebase project; the apps use its Realtime Database REST API with anonymous auth and a realtime SSE stream, falling back to polling only when the stream is not connected. Both apps need the same API key, database URL, and sync code. Local saves push almost right away, and history entries merge by id while timers, settings, and the running flag are whole-state latest-change-wins. Setup steps, the wire protocol, and limitations are in [docs/SYNC.md](docs/SYNC.md).
@@ -84,6 +104,8 @@ LiquidTimer/
 │   └── ios-build.yml
 ├── .gitignore
 ├── desktop/
+│   ├── installer/
+│   │   └── LiquidTimer.iss
 │   ├── LiquidTimer.Desktop.sln
 │   ├── LiquidTimer.Core/
 │   │   ├── JsonCodec.cs
@@ -152,7 +174,10 @@ The job installs XcodeGen, runs `xcodegen generate`, builds the `LiquidTimer` sc
 - `LiquidTimer-unsigned-<sha>` — the IPA, kept for 14 days
 - `LiquidTimer-build-log-<sha>` — `build.log`, uploaded even if the build fails
 
-`.github/workflows/desktop-build.yml` runs on `windows-latest`. It triggers on `workflow_dispatch`, and on `push` and `pull_request` when `desktop/**` or the workflow file changes. It installs the .NET 10 SDK, runs the Core tests in Release, then builds the WPF desktop project in Release.
+`.github/workflows/desktop-build.yml` runs on `windows-latest`. It triggers on `workflow_dispatch`, and on `push` and `pull_request` when `desktop/**` or the workflow file changes. It installs the .NET 10 SDK, runs the Core tests in Release, builds the WPF desktop project in Release, publishes a self-contained win-x64 build, and builds the Inno Setup installer. It uploads:
+
+- `LiquidTimer-Installer` — `LiquidTimer-Setup.exe`, kept for 30 days
+- `LiquidTimer-Portable-win-x64` — the self-contained publish folder zipped, kept for 30 days
 
 ## Verification
 
@@ -161,6 +186,7 @@ Desktop:
 - `dotnet test desktop/LiquidTimer.Core.Tests/LiquidTimer.Core.Tests.csproj -c Release` — 98 tests pass.
 - `dotnet build desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj -c Release` — builds clean.
 - The Release executable was launched locally on Windows 11 and opened a window.
+- The self-contained publish and the Inno Setup installer were built locally. A silent install put the exe and `Assets/alarm.wav` in `%LOCALAPPDATA%\Programs\LiquidTimer`, added the Start Menu shortcut, and launched. A silent uninstall removed the install folder and shortcut and left `%LOCALAPPDATA%\LiquidTimer\state.json` in place.
 
 iOS:
 
