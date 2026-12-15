@@ -444,7 +444,7 @@ struct UnitFieldsView: View {
             .autocorrectionDisabled(false)
 
         Picker("Direction", selection: $draft.isCountdown) {
-            Text("Up").tag(false)
+            Text("Countup").tag(false)
             Text("Countdown").tag(true)
         }
         .pickerStyle(.segmented)

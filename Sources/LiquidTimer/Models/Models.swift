@@ -29,9 +29,9 @@ enum TimerKind: String, Codable, CaseIterable, Hashable, Sendable {
 
     var label: String {
         switch self {
-        case .standaloneUp: return "Up"
+        case .standaloneUp: return "Countup"
         case .standaloneDown: return "Countdown"
-        case .linkedUp: return "Linked Up"
+        case .linkedUp: return "Linked Countup"
         case .linkedDown: return "Linked Countdown"
         }
     }

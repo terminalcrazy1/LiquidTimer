@@ -4,7 +4,7 @@ A SwiftUI timer app for iOS 26, built with native Liquid Glass. Timers are drive
 
 ## Features
 
-- **Standalone timers** — count up or count down. A standalone up timer shows elapsed time; a countdown shows remaining time and counts past zero instead of clamping.
+- **Standalone timers** — count up or count down. A standalone countup timer shows elapsed time; a countdown shows remaining time and counts past zero instead of clamping.
 - **Linked groups** — two or more timers that share one `pairID` (the group ID). Each member keeps its own name, direction (count-up or countdown), target, and reset schedule. Enable/disable, manual reset, scheduled reset, and manual adjust change every member together, and groups can mix directions. The card badge shows the group's member count.
 - **Global Start / Stop** — runs or pauses every enabled timer together. Disabled timers are left alone.
 - **Per-timer controls** — enable toggle, Reset, Adjust, and Edit on each card. Edit opens the timer editor.
