@@ -3,30 +3,75 @@ import Foundation
 enum TimerKind: String, Codable, CaseIterable, Hashable, Sendable {
     case standaloneUp
     case standaloneDown
-    case linkedPair
+    case linkedUp
+    case linkedDown
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        if raw == "linkedPair" {
+            // Legacy persisted linked pairs migrate to countdown linked members.
+            self = .linkedDown
+        } else if let kind = TimerKind(rawValue: raw) {
+            self = kind
+        } else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unknown TimerKind: \(raw)"
+            )
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 
     var label: String {
         switch self {
         case .standaloneUp: return "Up"
         case .standaloneDown: return "Countdown"
-        case .linkedPair: return "Linked Pair"
+        case .linkedUp: return "Linked Up"
+        case .linkedDown: return "Linked Countdown"
+        }
+    }
+
+    var isLinked: Bool {
+        switch self {
+        case .standaloneUp, .standaloneDown: return false
+        case .linkedUp, .linkedDown: return true
         }
     }
 
     var isCountdown: Bool {
         switch self {
-        case .standaloneUp: return false
-        case .standaloneDown, .linkedPair: return true
+        case .standaloneUp, .linkedUp: return false
+        case .standaloneDown, .linkedDown: return true
         }
+    }
+
+    /// Coerces this kind into the linked or standalone family, preserving direction.
+    func normalized(linked: Bool) -> TimerKind {
+        if linked {
+            return isCountdown ? .linkedDown : .linkedUp
+        }
+        return isCountdown ? .standaloneDown : .standaloneUp
     }
 
     var symbolName: String {
         switch self {
         case .standaloneUp: return "arrow.up.circle"
         case .standaloneDown: return "arrow.down.circle"
-        case .linkedPair: return "link.circle"
+        case .linkedUp, .linkedDown: return "link.circle"
         }
     }
+}
+
+struct TimerMemberSpec: Equatable, Sendable {
+    var name: String
+    var kind: TimerKind
+    var targetSeconds: Double
+    var resetRule: ResetRule
 }
 
 enum ResetType: String, Codable, Hashable, Sendable {

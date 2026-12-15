@@ -86,8 +86,11 @@ struct ResetRuleDraft: Equatable {
     }
 }
 
-struct UnitDraft: Equatable {
+struct UnitDraft: Identifiable, Equatable {
+    var id: UUID = UUID()
+    var originalID: UUID? = nil
     var name: String = ""
+    var isCountdown: Bool = true
     var hours: Int = 0
     var minutes: Int = 0
     var seconds: Int = 0
@@ -97,15 +100,35 @@ struct UnitDraft: Equatable {
         Double(max(0, hours * 3600 + minutes * 60 + seconds))
     }
 
-    init() {}
+    init(isCountdown: Bool = true) {
+        self.isCountdown = isCountdown
+    }
 
     init(unit: TimerUnit) {
+        originalID = unit.id
         name = unit.name
+        isCountdown = unit.kind.isCountdown
         let total = max(0, Int(unit.targetSeconds.rounded()))
         hours = total / 3600
         minutes = (total % 3600) / 60
         seconds = total % 60
         rule = ResetRuleDraft(rule: unit.resetRule)
+    }
+
+    func kind(linked: Bool) -> TimerKind {
+        if linked {
+            return isCountdown ? .linkedDown : .linkedUp
+        }
+        return isCountdown ? .standaloneDown : .standaloneUp
+    }
+
+    func memberSpec(linked: Bool) -> TimerMemberSpec {
+        TimerMemberSpec(
+            name: name,
+            kind: kind(linked: linked),
+            targetSeconds: targetSeconds,
+            resetRule: rule.toRule()
+        )
     }
 }
 
@@ -115,12 +138,10 @@ struct TimerEditorSheet: View {
 
     let mode: TimerEditorMode
 
-    @State private var kind: TimerKind = .standaloneDown
-    @State private var firstDraft = UnitDraft()
-    @State private var secondDraft = UnitDraft()
+    @State private var isLinkedGroup = false
+    @State private var originalGroupID: UUID?
+    @State private var drafts: [UnitDraft] = [UnitDraft()]
     @State private var loaded = false
-    @State private var editingFirst: TimerUnit?
-    @State private var editingSecond: TimerUnit?
     @State private var showDeleteConfirmation = false
 
     private var isEditing: Bool {
@@ -128,8 +149,13 @@ struct TimerEditorSheet: View {
         return false
     }
 
-    private var isPair: Bool {
-        kind == .linkedPair
+    private var deleteLabel: String {
+        isLinkedGroup ? "Delete Linked Group" : "Delete Timer"
+    }
+
+    private var deletionTargetID: UUID? {
+        if case .edit(let id) = mode { return id }
+        return drafts.compactMap(\.originalID).first
     }
 
     var body: some View {
@@ -139,38 +165,43 @@ struct TimerEditorSheet: View {
                 Form {
                     if !isEditing {
                         Section("Type") {
-                            Picker("Timer Type", selection: $kind) {
-                                ForEach(TimerKind.allCases, id: \.self) { option in
-                                    Label(option.label, systemImage: option.symbolName).tag(option)
-                                }
+                            Picker("Timer Type", selection: Binding(
+                                get: { isLinkedGroup },
+                                set: { setLinked($0) }
+                            )) {
+                                Text("Standalone").tag(false)
+                                Text("Linked Group").tag(true)
                             }
                             .pickerStyle(.segmented)
                         }
                     }
 
-                    if isPair {
-                        Section("First Timer") {
-                            UnitFieldsView(draft: $firstDraft, isPair: true)
+                    ForEach($drafts) { $draft in
+                        Section {
+                            UnitFieldsView(draft: $draft, isGroupMember: isLinkedGroup)
+                            if isLinkedGroup && drafts.count > 2 {
+                                Button(role: .destructive) {
+                                    removeDraft(id: $draft.wrappedValue.id)
+                                } label: {
+                                    Label("Remove Member", systemImage: "minus.circle")
+                                }
+                            }
+                        } header: {
+                            Text(sectionHeader(for: $draft.wrappedValue))
                         }
-                    } else {
-                        Section("Timer") {
-                            UnitFieldsView(draft: $firstDraft, isPair: false)
+
+                        Section(isLinkedGroup ? "\(sectionHeader(for: $draft.wrappedValue)) Scheduled Reset" : "Scheduled Reset") {
+                            ruleEditor($draft.rule)
                         }
                     }
 
-                    if isPair {
-                        Section("Second Timer") {
-                            UnitFieldsView(draft: $secondDraft, isPair: true)
-                        }
-                    }
-
-                    Section("Scheduled Reset") {
-                        ruleEditor($firstDraft.rule)
-                    }
-
-                    if isPair {
-                        Section("Second Timer Scheduled Reset") {
-                            ruleEditor($secondDraft.rule)
+                    if isLinkedGroup {
+                        Section {
+                            Button {
+                                addMemberDraft()
+                            } label: {
+                                Label("Add Member", systemImage: "plus.circle")
+                            }
                         }
                     }
 
@@ -179,7 +210,7 @@ struct TimerEditorSheet: View {
                             Button(role: .destructive) {
                                 showDeleteConfirmation = true
                             } label: {
-                                Label(isPair ? "Delete Linked Pair" : "Delete Timer", systemImage: "trash")
+                                Label(deleteLabel, systemImage: "trash")
                             }
                         }
                     }
@@ -207,37 +238,73 @@ struct TimerEditorSheet: View {
                 loadIfNeeded()
             }
             .confirmationDialog(
-                isPair ? "Delete Linked Pair" : "Delete Timer",
+                deleteLabel,
                 isPresented: $showDeleteConfirmation,
                 titleVisibility: .visible
             ) {
                 Button("Delete", role: .destructive) {
-                    if let id = editingFirst?.id {
+                    if let id = deletionTargetID {
                         store.deleteUnit(id: id)
                     }
                     dismiss()
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text(isPair
-                     ? "This removes both linked timers and cancels their pending notifications."
-                     : "This removes the timer and cancels its pending notifications.")
+                Text(deleteConfirmationMessage)
             }
         }
+    }
+
+    private var deleteConfirmationMessage: String {
+        if isLinkedGroup {
+            return "This removes all \(drafts.count) linked timers and cancels their pending notifications."
+        }
+        return "This removes the timer and cancels its pending notifications."
+    }
+
+    private func sectionHeader(for draft: UnitDraft) -> String {
+        if !isLinkedGroup { return "Timer" }
+        let index = drafts.firstIndex { $0.id == draft.id } ?? 0
+        return "Member \(index + 1)"
+    }
+
+    private func setLinked(_ linked: Bool) {
+        guard linked != isLinkedGroup else { return }
+        isLinkedGroup = linked
+        if linked {
+            while drafts.count < 2 {
+                drafts.append(UnitDraft())
+            }
+        } else if drafts.count > 1 {
+            drafts = [drafts[0]]
+        }
+    }
+
+    private func addMemberDraft() {
+        drafts.append(UnitDraft())
+    }
+
+    private func removeDraft(id: UUID) {
+        guard drafts.count > 2 else { return }
+        drafts.removeAll { $0.id == id }
     }
 
     private func loadIfNeeded() {
         guard !loaded else { return }
         loaded = true
         guard case .edit(let id) = mode, let unit = store.unit(withID: id) else { return }
-        editingFirst = unit
-        kind = unit.kind
-        firstDraft = UnitDraft(unit: unit)
-        if let partner = store.pairPartner(of: unit) {
-            editingSecond = partner
-            secondDraft = UnitDraft(unit: partner)
+        if unit.kind.isLinked || unit.pairID != nil {
+            isLinkedGroup = true
+            originalGroupID = unit.pairID
+            let members = store.groupMembers(of: unit)
+            drafts = members.map { UnitDraft(unit: $0) }
+            while drafts.count < 2 {
+                drafts.append(UnitDraft())
+            }
         } else {
-            kind = unit.kind == .linkedPair ? .standaloneDown : unit.kind
+            isLinkedGroup = false
+            originalGroupID = nil
+            drafts = [UnitDraft(unit: unit)]
         }
     }
 
@@ -289,58 +356,98 @@ struct TimerEditorSheet: View {
     }
 
     private func save() {
-        let firstRule = firstDraft.rule.toRule()
-        let secondRule = secondDraft.rule.toRule()
-
+        let now = Date()
         switch mode {
         case .add:
-            if kind == .linkedPair {
-                store.addPair(
-                    firstName: firstDraft.name,
-                    firstTargetSeconds: firstDraft.targetSeconds,
-                    firstRule: firstRule,
-                    secondName: secondDraft.name,
-                    secondTargetSeconds: secondDraft.targetSeconds,
-                    secondRule: secondRule
+            if isLinkedGroup {
+                store.addGroup(
+                    members: drafts.map { $0.memberSpec(linked: true) },
+                    now: now
                 )
-            } else {
+            } else if let draft = drafts.first {
                 store.addStandalone(
-                    name: firstDraft.name,
-                    kind: kind,
-                    targetSeconds: firstDraft.targetSeconds,
-                    resetRule: firstRule
+                    name: draft.name,
+                    kind: draft.kind(linked: false),
+                    targetSeconds: draft.targetSeconds,
+                    resetRule: draft.rule.toRule(),
+                    now: now
                 )
             }
         case .edit:
-            if let first = editingFirst {
-                store.updateUnit(
-                    id: first.id,
-                    name: firstDraft.name,
-                    targetSeconds: firstDraft.targetSeconds,
-                    resetRule: firstRule
-                )
-            }
-            if let second = editingSecond {
-                store.updateUnit(
-                    id: second.id,
-                    name: secondDraft.name,
-                    targetSeconds: secondDraft.targetSeconds,
-                    resetRule: secondRule
+            saveEdits(now: now)
+        }
+        dismiss()
+    }
+
+    private func saveEdits(now: Date) {
+        if !isLinkedGroup {
+            guard let draft = drafts.first, let originalID = draft.originalID else { return }
+            store.updateUnit(
+                id: originalID,
+                name: draft.name,
+                kind: draft.kind(linked: false),
+                targetSeconds: draft.targetSeconds,
+                resetRule: draft.rule.toRule(),
+                now: now
+            )
+            return
+        }
+
+        let groupID = originalGroupID ?? drafts
+            .compactMap(\.originalID)
+            .compactMap { store.unit(withID: $0)?.pairID }
+            .first
+        var existingIDs: Set<UUID> = []
+        if let groupID {
+            existingIDs = Set(store.state.units.filter { $0.pairID == groupID }.map { $0.id })
+        }
+
+        // Update existing members first.
+        for draft in drafts {
+            guard let originalID = draft.originalID else { continue }
+            store.updateUnit(
+                id: originalID,
+                name: draft.name,
+                kind: draft.kind(linked: true),
+                targetSeconds: draft.targetSeconds,
+                resetRule: draft.rule.toRule(),
+                now: now
+            )
+        }
+
+        // Add newly created members to the same group.
+        if let groupID {
+            for draft in drafts where draft.originalID == nil {
+                store.addGroupMember(
+                    groupID: groupID,
+                    spec: draft.memberSpec(linked: true),
+                    now: now
                 )
             }
         }
-        dismiss()
+
+        // Remove members that were dropped from the editor.
+        let keptIDs = Set(drafts.compactMap(\.originalID))
+        for removedID in existingIDs.subtracting(keptIDs) {
+            store.removeMember(id: removedID)
+        }
     }
 }
 
 struct UnitFieldsView: View {
     @Binding var draft: UnitDraft
-    let isPair: Bool
+    let isGroupMember: Bool
 
     var body: some View {
-        TextField(LocalizedStringKey(isPair ? "Timer Name" : "Name"), text: $draft.name)
+        TextField(LocalizedStringKey(isGroupMember ? "Member Name" : "Name"), text: $draft.name)
             .textInputAutocapitalization(.words)
             .autocorrectionDisabled(false)
+
+        Picker("Direction", selection: $draft.isCountdown) {
+            Text("Up").tag(false)
+            Text("Countdown").tag(true)
+        }
+        .pickerStyle(.segmented)
 
         Stepper("Hours \(draft.hours)", value: $draft.hours, in: 0...99)
         Stepper("Minutes \(draft.minutes)", value: $draft.minutes, in: 0...59)

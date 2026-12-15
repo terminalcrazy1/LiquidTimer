@@ -56,7 +56,7 @@ struct TimersView: View {
                 .foregroundStyle(.cyan)
             Text("No Timers Yet")
                 .font(.title2.weight(.bold))
-            Text("Tap the plus button to add a standalone timer or a linked pair.")
+            Text("Tap the plus button to add a standalone timer or a linked group.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -155,8 +155,9 @@ struct TimerCardView: View {
                         .lineLimit(1)
                     HStack(spacing: 6) {
                         modeBadge(current)
-                        if current.pairID != nil {
-                            Label("Sync pair", systemImage: "link")
+                        if current.kind.isLinked, let pairID = current.pairID {
+                            let memberCount = store.state.units.filter { $0.pairID == pairID }.count
+                            Label("Linked ×\(memberCount)", systemImage: "link")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.secondary)
                         }
@@ -308,7 +309,8 @@ struct TimerCardView: View {
         switch current.kind {
         case .standaloneUp: return .teal
         case .standaloneDown: return .cyan
-        case .linkedPair: return .blue
+        case .linkedUp: return .blue
+        case .linkedDown: return .indigo
         }
     }
 }

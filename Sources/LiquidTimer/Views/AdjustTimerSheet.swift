@@ -133,7 +133,7 @@ struct AdjustTimerSheet: View {
             in: RoundedRectangle(cornerRadius: 24, style: .continuous)
         )
 
-        Text("Adjusts the current value without resetting; cycle start and history are unchanged. Linked pair members change together. Countdowns clamp elapsed at zero, and alarms re-arm when brought back under target.")
+        Text("Adjusts the current value without resetting; cycle start and history are unchanged. Linked group members change together. Countdowns clamp elapsed at zero, and alarms re-arm when brought back under target.")
             .font(.footnote)
             .foregroundStyle(.secondary)
             .padding(.top, 4)

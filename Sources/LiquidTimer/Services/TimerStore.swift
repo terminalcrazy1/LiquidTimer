@@ -64,7 +64,7 @@ final class TimerStore: ObservableObject {
         let pairID = UUID()
         let screenTime = TimerUnit(
             name: "Screen Time",
-            kind: .linkedPair,
+            kind: .linkedDown,
             targetSeconds: 20 * 3600,
             accumulatedSeconds: 0,
             startedAt: nil,
@@ -76,7 +76,7 @@ final class TimerStore: ObservableObject {
         )
         let violentFPS = TimerUnit(
             name: "Violent / FPS",
-            kind: .linkedPair,
+            kind: .linkedDown,
             targetSeconds: 5 * 3600,
             accumulatedSeconds: 0,
             startedAt: nil,
@@ -178,16 +178,18 @@ final class TimerStore: ObservableObject {
         rescheduleNotifications(now: now)
     }
 
-    // MARK: - Enable / disable (pairs sync)
+    /// Members sharing the unit's group ID, or just the unit when standalone.
+    func groupMembers(of unit: TimerUnit) -> [TimerUnit] {
+        guard let pairID = unit.pairID else { return [unit] }
+        let members = state.units.filter { $0.pairID == pairID }
+        return members.isEmpty ? [unit] : members
+    }
+
+    // MARK: - Enable / disable (groups sync)
 
     func setEnabled(id: UUID, enabled: Bool, now: Date = Date()) {
         guard let anchor = state.units.first(where: { $0.id == id }) else { return }
-        let targetIDs: Set<UUID>
-        if let pairID = anchor.pairID {
-            targetIDs = Set(state.units.filter { $0.pairID == pairID }.map { $0.id })
-        } else {
-            targetIDs = [id]
-        }
+        let targetIDs = Set(groupMembers(of: anchor).map { $0.id })
         var units = state.units
         for index in units.indices where targetIDs.contains(units[index].id) {
             if enabled {
@@ -214,12 +216,7 @@ final class TimerStore: ObservableObject {
 
     func manualReset(id: UUID, now: Date = Date()) {
         guard let anchor = state.units.first(where: { $0.id == id }) else { return }
-        let targetIDs: Set<UUID>
-        if let pairID = anchor.pairID {
-            targetIDs = Set(state.units.filter { $0.pairID == pairID }.map { $0.id })
-        } else {
-            targetIDs = [id]
-        }
+        let targetIDs = Set(groupMembers(of: anchor).map { $0.id })
         var entries: [HistoryEntry] = []
         var units = state.units
         for index in units.indices where targetIDs.contains(units[index].id) {
@@ -254,12 +251,7 @@ final class TimerStore: ObservableObject {
         guard let anchor = state.units.first(where: { $0.id == id }) else { return }
         let currentElapsed = elapsed(for: anchor, at: now)
         let newElapsed = max(0, currentElapsed + elapsedDelta)
-        let targetIDs: Set<UUID>
-        if let pairID = anchor.pairID {
-            targetIDs = Set(state.units.filter { $0.pairID == pairID }.map { $0.id })
-        } else {
-            targetIDs = [id]
-        }
+        let targetIDs = Set(groupMembers(of: anchor).map { $0.id })
         var units = state.units
         for index in units.indices where targetIDs.contains(units[index].id) {
             var unit = units[index]
@@ -285,8 +277,8 @@ final class TimerStore: ObservableObject {
         var entries: [HistoryEntry] = []
         var units = state.units
 
-        // Standalone units process on their own; linked pair members process as one
-        // group so any member's due occurrence resets the whole pair at that date.
+        // Standalone units process on their own; linked group members process as one
+        // group so any member's due occurrence resets the whole group at that date.
         var groups: [[Int]] = []
         var pairGroupIndex: [UUID: Int] = [:]
         for index in units.indices {
@@ -406,10 +398,11 @@ final class TimerStore: ObservableObject {
 
     func addStandalone(name: String, kind: TimerKind, targetSeconds: Double, resetRule: ResetRule, now: Date = Date()) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalName = trimmed.isEmpty ? (kind == .standaloneUp ? "Timer" : "Countdown") : trimmed
+        let normalized = kind.normalized(linked: false)
+        let finalName = trimmed.isEmpty ? (normalized.isCountdown ? "Countdown" : "Timer") : trimmed
         let unit = TimerUnit(
             name: finalName,
-            kind: kind == .linkedPair ? .standaloneDown : kind,
+            kind: normalized,
             targetSeconds: max(0, targetSeconds),
             accumulatedSeconds: 0,
             startedAt: nil,
@@ -423,50 +416,79 @@ final class TimerStore: ObservableObject {
         save()
     }
 
-    func addPair(
-        firstName: String,
-        firstTargetSeconds: Double,
-        firstRule: ResetRule,
-        secondName: String,
-        secondTargetSeconds: Double,
-        secondRule: ResetRule,
-        now: Date = Date()
-    ) {
-        let pairID = UUID()
-        let a = firstName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let b = secondName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let first = TimerUnit(
-            name: a.isEmpty ? "Pair A" : a,
-            kind: .linkedPair,
-            targetSeconds: max(0, firstTargetSeconds),
-            accumulatedSeconds: 0,
-            startedAt: nil,
-            cycleStart: now,
-            resetRule: firstRule,
-            alarmFired: false,
-            isEnabled: false,
-            pairID: pairID
-        )
-        let second = TimerUnit(
-            name: b.isEmpty ? "Pair B" : b,
-            kind: .linkedPair,
-            targetSeconds: max(0, secondTargetSeconds),
-            accumulatedSeconds: 0,
-            startedAt: nil,
-            cycleStart: now,
-            resetRule: secondRule,
-            alarmFired: false,
-            isEnabled: false,
-            pairID: pairID
-        )
-        state.units.append(contentsOf: [first, second])
+    /// Creates a linked group with a fresh group ID. Requires at least 2 members.
+    func addGroup(members: [TimerMemberSpec], now: Date = Date()) {
+        var specs = members
+        while specs.count < 2 {
+            specs.append(TimerMemberSpec(
+                name: "Member \(specs.count + 1)",
+                kind: .linkedDown,
+                targetSeconds: 0,
+                resetRule: .none
+            ))
+        }
+        let groupID = UUID()
+        let units = specs.enumerated().map { index, spec -> TimerUnit in
+            let trimmed = spec.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return TimerUnit(
+                name: trimmed.isEmpty ? "Member \(index + 1)" : trimmed,
+                kind: spec.kind.normalized(linked: true),
+                targetSeconds: max(0, spec.targetSeconds),
+                accumulatedSeconds: 0,
+                startedAt: nil,
+                cycleStart: now,
+                resetRule: spec.resetRule,
+                alarmFired: false,
+                isEnabled: false,
+                pairID: groupID
+            )
+        }
+        state.units.append(contentsOf: units)
         save()
     }
 
-    func updateUnit(id: UUID, name: String, targetSeconds: Double, resetRule: ResetRule, now: Date = Date()) {
+    /// Adds a member to an existing group, aligned with the group's current state and elapsed time.
+    func addGroupMember(groupID: UUID, spec: TimerMemberSpec, now: Date = Date()) {
+        let members = state.units.filter { $0.pairID == groupID }
+        guard let first = members.first else { return }
+        let trimmed = spec.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = trimmed.isEmpty ? "Member \(members.count + 1)" : trimmed
+        let enabled = first.isEnabled
+        let groupElapsed = elapsed(for: first, at: now)
+        let unit = TimerUnit(
+            name: finalName,
+            kind: spec.kind.normalized(linked: true),
+            targetSeconds: max(0, spec.targetSeconds),
+            accumulatedSeconds: groupElapsed,
+            startedAt: (state.isRunning && enabled) ? now : nil,
+            cycleStart: now,
+            resetRule: spec.resetRule,
+            alarmFired: false,
+            isEnabled: enabled,
+            pairID: groupID
+        )
+        state.units.append(unit)
+        save()
+        rescheduleNotifications(now: now)
+    }
+
+    func updateUnit(
+        id: UUID,
+        name: String,
+        kind: TimerKind,
+        targetSeconds: Double,
+        resetRule: ResetRule,
+        now: Date = Date()
+    ) {
         guard let index = state.units.firstIndex(where: { $0.id == id }) else { return }
+        let isGroupMember = state.units[index].pairID != nil
+        let normalized = kind.normalized(linked: isGroupMember)
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         state.units[index].name = trimmed.isEmpty ? state.units[index].name : trimmed
+        if state.units[index].kind != normalized {
+            state.units[index].kind = normalized
+            state.units[index].alarmFired = false
+        }
         let newTarget = max(0, targetSeconds)
         if state.units[index].targetSeconds != newTarget {
             state.units[index].targetSeconds = newTarget
@@ -483,6 +505,16 @@ final class TimerStore: ObservableObject {
         rescheduleNotifications(now: now)
     }
 
+    /// Removes a single member from a linked group, keeping at least 2 members.
+    func removeMember(id: UUID) {
+        guard let unit = state.units.first(where: { $0.id == id }), let groupID = unit.pairID else { return }
+        let members = state.units.filter { $0.pairID == groupID }
+        guard members.count > 2 else { return }
+        state.units.removeAll { $0.id == id }
+        save()
+        rescheduleNotifications()
+    }
+
     func deleteUnit(id: UUID) {
         guard let unit = state.units.first(where: { $0.id == id }) else { return }
         var idsToRemove: Set<UUID> = [id]
@@ -495,8 +527,7 @@ final class TimerStore: ObservableObject {
     }
 
     func pairPartner(of unit: TimerUnit) -> TimerUnit? {
-        guard let pairID = unit.pairID else { return nil }
-        return state.units.first { $0.pairID == pairID && $0.id != unit.id }
+        groupMembers(of: unit).first { $0.id != unit.id }
     }
 
     // MARK: - Settings
