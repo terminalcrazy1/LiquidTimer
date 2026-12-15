@@ -83,6 +83,8 @@ public sealed class SyncConfig
     public string? RefreshToken { get; set; }
     public long LastRemoteUpdatedAt { get; set; }
     public string? LastRemoteETag { get; set; }
+    public bool Dirty { get; set; }
+    public long DirtyAtMs { get; set; }
 
     /// <summary>Same charset as iOS SyncManager.generateSyncCode (excludes confusing 0/1/i/l/o).</summary>
     public const string SyncCodeAlphabet = "abcdefghjkmnpqrstuvwxyz23456789";

@@ -65,6 +65,8 @@ public sealed class SyncService : IDisposable
         _http = handler is null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _debounceDelay = debounceDelay ?? TimeSpan.FromSeconds(1);
+        _dirty = config.Dirty;
+        _dirtyAtMs = config.Dirty ? config.DirtyAtMs : 0;
         _status = new SyncStatus(config.Enabled ? SyncStatusKind.Idle : SyncStatusKind.Disabled, config.Enabled ? "Idle" : "Sync disabled");
         _store.LocalSaved += OnLocalSave;
     }
@@ -182,12 +184,19 @@ public sealed class SyncService : IDisposable
 
     private void OnLocalSave()
     {
-        if (_disposed || !Config.Enabled)
+        if (_disposed)
         {
             return;
         }
         _dirty = true;
         _dirtyAtMs = NowMs();
+        Config.Dirty = true;
+        Config.DirtyAtMs = _dirtyAtMs;
+        SaveConfig();
+        if (!Config.Enabled)
+        {
+            return;
+        }
         ScheduleDebouncedPush();
     }
 
@@ -291,13 +300,14 @@ public sealed class SyncService : IDisposable
         try
         {
             SetStatus(SyncStatusKind.Syncing, "Syncing…");
-            var envelope = BuildEnvelope(NextUpdatedAt());
+            var snapshotDirtyAt = _dirty ? _dirtyAtMs : 0;
+            var envelope = BuildEnvelope(snapshotDirtyAt);
             var result = await SendPutAsync(envelope, ifMatch: null);
             if (!result.Success)
             {
                 throw new InvalidOperationException($"HTTP {(int)result.StatusCode}: {result.Body}");
             }
-            CommitPush(envelope, result.ETag, snapshotDirtyAt: _dirtyAtMs);
+            CommitPush(envelope, result.ETag, snapshotDirtyAt: snapshotDirtyAt);
         }
         catch (Exception ex)
         {
@@ -318,13 +328,14 @@ public sealed class SyncService : IDisposable
         if (remote is null)
         {
             // Remote null -> push local.
-            var envelope = BuildEnvelope(NextUpdatedAt());
+            var initialSnapshot = _dirty ? _dirtyAtMs : 0;
+            var envelope = BuildEnvelope(initialSnapshot);
             var result = await SendPutAsync(envelope, ifMatch: null);
             if (!result.Success)
             {
                 throw new InvalidOperationException($"HTTP {(int)result.StatusCode}: {result.Body}");
             }
-            CommitPush(envelope, result.ETag, snapshotDirtyAt: _dirtyAtMs);
+            CommitPush(envelope, result.ETag, snapshotDirtyAt: initialSnapshot);
             return;
         }
 
@@ -343,7 +354,7 @@ public sealed class SyncService : IDisposable
             if (_dirty)
             {
                 var pendingSnapshot = _dirtyAtMs;
-                var pendingEnvelope = BuildEnvelope(NextUpdatedAt());
+                var pendingEnvelope = BuildEnvelope(pendingSnapshot, env.UpdatedAt);
                 await ConditionalPutAsync(pendingEnvelope, etag ?? Config.LastRemoteETag, allowRetryOn412, pendingSnapshot);
             }
             else
@@ -362,7 +373,7 @@ public sealed class SyncService : IDisposable
             if (_dirty)
             {
                 var pendingSnapshot = _dirtyAtMs;
-                var pendingEnvelope = BuildEnvelope(NextUpdatedAt());
+                var pendingEnvelope = BuildEnvelope(pendingSnapshot, env.UpdatedAt);
                 await ConditionalPutAsync(pendingEnvelope, etag ?? Config.LastRemoteETag, allowRetryOn412, pendingSnapshot);
             }
             else
@@ -374,24 +385,25 @@ public sealed class SyncService : IDisposable
 
         var dirtySnapshot = _dirtyAtMs;
         var isDirty = _dirty;
+        var remoteChangedAt = env.ChangedAt ?? env.UpdatedAt;
 
-        if (!isDirty || env.UpdatedAt > dirtySnapshot)
+        if (!isDirty || CompareConflictTuple(remoteChangedAt, env.DeviceId, dirtySnapshot, Config.DeviceId) > 0)
         {
-            // Remote newer than local (or local clean) -> adopt remote without marking dirty.
+            // Remote wins by (changedAt, deviceId) or local is clean -> adopt remote without marking dirty.
             Config.LastRemoteUpdatedAt = env.UpdatedAt;
             Config.LastRemoteETag = etag;
-            SaveConfig();
             if (_dirtyAtMs == dirtySnapshot)
             {
-                _dirty = false;
+                ClearDirty();
             }
+            SaveConfig();
             _store.ApplyRemote(env.State, _clock());
             SetStatus(SyncStatusKind.Synced, "Synced");
             return;
         }
 
-        // Local dirty and not older than remote -> conditional PUT must win or surface conflict.
-        var localEnvelope = BuildEnvelope(NextUpdatedAt());
+        // Local dirty and wins (or ties with larger deviceId) -> conditional PUT must win or surface conflict.
+        var localEnvelope = BuildEnvelope(dirtySnapshot, env.UpdatedAt);
         await ConditionalPutAsync(localEnvelope, etag, allowRetryOn412, dirtySnapshot);
     }
 
@@ -426,24 +438,50 @@ public sealed class SyncService : IDisposable
         {
             Config.LastRemoteETag = etag;
         }
-        SaveConfig();
         if (_dirtyAtMs == snapshotDirtyAt)
         {
-            _dirty = false;
+            ClearDirty();
         }
+        SaveConfig();
         SetStatus(SyncStatusKind.Synced, "Synced");
     }
 
-    private long NextUpdatedAt()
+    private void ClearDirty()
     {
-        var nowMs = NowMs();
-        return nowMs > Config.LastRemoteUpdatedAt ? nowMs : Config.LastRemoteUpdatedAt + 1;
+        _dirty = false;
+        _dirtyAtMs = 0;
+        Config.Dirty = false;
+        Config.DirtyAtMs = 0;
     }
 
-    private SyncEnvelope BuildEnvelope(long updatedAt) => new()
+    private static int CompareConflictTuple(long changedAtA, Guid deviceIdA, long changedAtB, Guid deviceIdB)
+    {
+        var byChangedAt = changedAtA.CompareTo(changedAtB);
+        if (byChangedAt != 0)
+        {
+            return byChangedAt;
+        }
+        return string.CompareOrdinal(
+            deviceIdA.ToString("D").ToLowerInvariant(),
+            deviceIdB.ToString("D").ToLowerInvariant());
+    }
+
+    private long NextUpdatedAt(long? remoteUpdatedAt = null)
+    {
+        var nowMs = NowMs();
+        var updatedAt = nowMs > Config.LastRemoteUpdatedAt ? nowMs : Config.LastRemoteUpdatedAt + 1;
+        if (remoteUpdatedAt is { } remote && remote >= updatedAt)
+        {
+            updatedAt = remote + 1;
+        }
+        return updatedAt;
+    }
+
+    private SyncEnvelope BuildEnvelope(long changedAt, long? remoteUpdatedAt = null) => new()
     {
         Schema = 1,
-        UpdatedAt = updatedAt,
+        UpdatedAt = NextUpdatedAt(remoteUpdatedAt),
+        ChangedAt = changedAt,
         DeviceId = Config.DeviceId,
         State = _store.State,
     };

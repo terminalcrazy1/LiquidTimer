@@ -326,6 +326,10 @@ public sealed class SyncEnvelope
     [JsonPropertyName("updatedAt")]
     public long UpdatedAt { get; set; }
 
+    [JsonPropertyName("changedAt")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? ChangedAt { get; set; }
+
     [JsonPropertyName("deviceId")]
     public Guid DeviceId { get; set; }
 

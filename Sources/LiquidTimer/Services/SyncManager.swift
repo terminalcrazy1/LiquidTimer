@@ -91,11 +91,14 @@ final class SyncManager: ObservableObject {
         static let refreshToken = "refreshToken"
         static let lastRemoteUpdatedAt = "lastRemoteUpdatedAt"
         static let lastRemoteETag = "lastRemoteETag"
+        static let dirty = "dirty"
+        static let dirtyAtMs = "dirtyAtMs"
     }
 
     private struct SyncEnvelope: Codable, Sendable {
         var schema: Int
         var updatedAt: Int64
+        var changedAt: Int64?
         var deviceId: String
         var state: AppState
     }
@@ -161,6 +164,8 @@ final class SyncManager: ObservableObject {
         let loadedRefreshToken = defaults.string(forKey: Key.refreshToken)
         let loadedLastUpdated = Int64(defaults.integer(forKey: Key.lastRemoteUpdatedAt))
         let loadedETag = defaults.string(forKey: Key.lastRemoteETag)
+        let loadedDirty = defaults.bool(forKey: Key.dirty)
+        let loadedDirtyAt = loadedDirty ? Int64(defaults.integer(forKey: Key.dirtyAtMs)) : 0
         let loadedStatus: SyncStatus = loadedEnabled ? .idle : .disabled
 
         self.enabled = loadedEnabled
@@ -170,6 +175,8 @@ final class SyncManager: ObservableObject {
         self.refreshToken = loadedRefreshToken
         self.lastRemoteUpdatedAt = loadedLastUpdated
         self.lastRemoteETag = loadedETag
+        self.dirty = loadedDirty
+        self.dirtyAtMs = loadedDirtyAt
         self.status = loadedStatus
 
         store.onLocalSave = { [weak self] in
@@ -319,6 +326,11 @@ final class SyncManager: ObservableObject {
         }
     }
 
+    private func persistDirtyState() {
+        defaults.set(dirty, forKey: Key.dirty)
+        defaults.set(Int(dirtyAtMs), forKey: Key.dirtyAtMs)
+    }
+
     private func resetRemoteBookmarks() {
         lastRemoteUpdatedAt = 0
         lastRemoteETag = nil
@@ -360,6 +372,7 @@ final class SyncManager: ObservableObject {
     private func noteLocalSave() {
         dirty = true
         dirtyAtMs = Self.nowMs()
+        persistDirtyState()
         guard enabled else { return }
         scheduleDebouncedPush()
     }
@@ -464,12 +477,18 @@ final class SyncManager: ObservableObject {
             return
         }
 
-        if !dirty || remote.updatedAt > dirtyAtMs {
+        let remoteChangedAt = remote.changedAt ?? remote.updatedAt
+        let localDeviceId = deviceId.lowercased()
+        let remoteDeviceId = remote.deviceId.lowercased()
+        let remoteWins = remoteChangedAt > dirtyAtMs
+            || (remoteChangedAt == dirtyAtMs && remoteDeviceId > localDeviceId)
+
+        if !dirty || remoteWins {
             adoptRemote(remote, etag: fetched.etag)
             return
         }
 
-        // Local state is dirty and at least as new as remote -> conditional PUT.
+        // Local state is dirty and wins on (changedAt, deviceId) -> conditional PUT.
         try await pushOrRetry(
             etag: fetched.etag,
             remoteUpdatedAt: remote.updatedAt,
@@ -495,6 +514,7 @@ final class SyncManager: ObservableObject {
         persistBookmarks()
         dirty = false
         dirtyAtMs = 0
+        persistDirtyState()
         debounceTask?.cancel()
         store.applyRemote(state: remote.state)
         status = .synced
@@ -546,6 +566,7 @@ final class SyncManager: ObservableObject {
 
     private func pushLocal(ifMatch etag: String?, remoteUpdatedAt: Int64?) async throws {
         let capturedDirtyAt = dirtyAtMs
+        let sentChangedAt = dirty ? capturedDirtyAt : 0
         let sentUpdatedAt = max(
             Self.nowMs(),
             max(capturedDirtyAt, max(lastRemoteUpdatedAt + 1, (remoteUpdatedAt ?? 0) + 1))
@@ -553,6 +574,7 @@ final class SyncManager: ObservableObject {
         let envelope = SyncEnvelope(
             schema: 1,
             updatedAt: sentUpdatedAt,
+            changedAt: sentChangedAt,
             deviceId: deviceId,
             state: store.state
         )
@@ -590,6 +612,7 @@ final class SyncManager: ObservableObject {
         if dirtyAtMs == capturedDirtyAt {
             dirty = false
             dirtyAtMs = 0
+            persistDirtyState()
         } else {
             pendingResync = true
         }

@@ -176,17 +176,51 @@ public class JsonParityTests
         var envelope = new SyncEnvelope
         {
             UpdatedAt = 1700000000000,
+            ChangedAt = 1699999999000,
             DeviceId = Guid.Parse("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
             State = new AppState { HasSeeded = true },
         };
         var json = JsonCodec.SerializeEnvelope(envelope);
         Assert.Equal(
-            "{\"schema\":1,\"updatedAt\":1700000000000,\"deviceId\":\"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE\",\"state\":{\"units\":[],\"history\":[],\"isRunning\":false,\"soundEnabled\":true,\"hasSeeded\":true}}",
+            "{\"schema\":1,\"updatedAt\":1700000000000,\"changedAt\":1699999999000,\"deviceId\":\"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE\",\"state\":{\"units\":[],\"history\":[],\"isRunning\":false,\"soundEnabled\":true,\"hasSeeded\":true}}",
             json);
         var back = JsonCodec.DeserializeEnvelope(json);
         Assert.Equal(envelope.DeviceId, back.DeviceId);
         Assert.Equal(1700000000000, back.UpdatedAt);
+        Assert.Equal(1699999999000, back.ChangedAt);
         Assert.True(back.State.HasSeeded);
+    }
+
+    [Fact]
+    public void Envelope_ChangedAtRoundTrips_AndLegacyMissingChangedAtDecodesNull()
+    {
+        var envelope = new SyncEnvelope
+        {
+            UpdatedAt = 1700000000000,
+            ChangedAt = 1699999999000,
+            DeviceId = Guid.Parse("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+            State = new AppState { HasSeeded = true },
+        };
+        var json = JsonCodec.SerializeEnvelope(envelope);
+        Assert.Contains("\"changedAt\":1699999999000", json);
+        var back = JsonCodec.DeserializeEnvelope(json);
+        Assert.Equal(1699999999000, back.ChangedAt);
+
+        const string legacy =
+            "{\"schema\":1,\"updatedAt\":1700000000000,\"deviceId\":\"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE\",\"state\":{\"units\":[],\"history\":[],\"isRunning\":false,\"soundEnabled\":true,\"hasSeeded\":true}}";
+        var legacyBack = JsonCodec.DeserializeEnvelope(legacy);
+        Assert.Null(legacyBack.ChangedAt);
+        Assert.Equal(1700000000000, legacyBack.UpdatedAt);
+        Assert.True(legacyBack.State.HasSeeded);
+
+        // Nullable changedAt on a hand-built envelope is omitted so legacy-shaped JSON stays legacy-shaped.
+        var legacySerialized = JsonCodec.SerializeEnvelope(new SyncEnvelope
+        {
+            UpdatedAt = 1700000000000,
+            DeviceId = Guid.Parse("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+            State = new AppState { HasSeeded = true },
+        });
+        Assert.DoesNotContain("\"changedAt\"", legacySerialized);
     }
 
     [Fact]
