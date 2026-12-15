@@ -8,3 +8,14 @@ xcuserdata/
 .swiftpm/
 /MEMORY.md
 /*-MEMORY.md
+
+# .NET / desktop build artifacts
+desktop/**/bin/
+desktop/**/obj/
+desktop/**/AppPackages/
+desktop/**/*.msix
+desktop/**/*.msixbundle
+desktop/**/BundleArtifacts/
+desktop/**/TestResults/
+*.user
+.vs/
