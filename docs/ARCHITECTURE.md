@@ -9,10 +9,10 @@ LiquidTimer has an iOS SwiftUI app and a Windows WPF desktop client in `desktop/
 | `Sources/LiquidTimer/App/LiquidTimerApp.swift` | `@main` app entry. Creates the shared `TimerStore` and `SyncManager` and injects them as environment objects (`LiquidTimerApp.swift:4-20`). |
 | `Sources/LiquidTimer/Models/Models.swift` | Codable model types, reset scheduling math, and time formatting. |
 | `Sources/LiquidTimer/Services/TimerStore.swift` | Single source of truth: persistence, ticker, timer folding, alarms, resets, notifications, sync hooks. |
-| `Sources/LiquidTimer/Services/SyncManager.swift` | Firebase sync: anonymous auth, config, debounced push, polling, ETag/LWW reconcile. |
+| `Sources/LiquidTimer/Services/SyncManager.swift` | Firebase sync: anonymous auth, config, realtime SSE stream, coalesced push, fallback polling, ETag/LWW reconcile, history merge. |
 | `Sources/LiquidTimer/Services/AlarmPlayer.swift` | Foreground alarm audio session, haptics, and looping WAV playback. |
 | `Sources/LiquidTimer/Services/NotificationDelegate.swift` | `UNUserNotificationCenterDelegate` and notification auth state mapping. |
-| `Sources/LiquidTimer/Views/ContentView.swift` | Ambient background, tab bar, scene-phase hooks, alarm overlay. |
+| `Sources/LiquidTimer/Views/ContentView.swift` | Ambient background, tab bar, scene-phase hooks including the inactive hook, alarm overlay. |
 | `Sources/LiquidTimer/Views/TimersView.swift` | Timer cards, linked group badge, global Start/Stop, add/edit entry points. |
 | `Sources/LiquidTimer/Views/TimerEditorSheet.swift` | Add/edit form, standalone or linked group choice, per-member direction/target/rule editors, member add/remove, confirmed delete. |
 | `Sources/LiquidTimer/Views/AdjustTimerSheet.swift` | Adjust sheet: add/subtract duration with a result preview. |
@@ -27,9 +27,9 @@ Desktop files:
 | Path | Role |
 | --- | --- |
 | `desktop/LiquidTimer.Desktop.sln` | Solution for the Core library, WPF client, and Core tests. |
-| `desktop/LiquidTimer.Core/` | `net10.0` class library: `Models.cs`, `JsonCodec.cs`, `StateStorage.cs`, `TimerStore.cs`, `SyncService.cs`. |
+| `desktop/LiquidTimer.Core/` | `net10.0` class library: `Models.cs`, `JsonCodec.cs`, `StateStorage.cs`, `TimerStore.cs`, `SyncService.cs`, `HistoryMerge.cs`, `SseParser.cs`. |
 | `desktop/LiquidTimer.Desktop/` | `net10.0-windows` WPF `WinExe` client: `App.xaml`, `App.xaml.cs`, `MainWindow.cs`, `Theming.cs`, `Ui.cs`, pages `TimersPage`/`HistoryPage`/`SettingsPage`, `Controls/TimerCard.cs`, dialogs `AdjustDialog.cs`/`TimerEditorDialog.cs`/`ConfirmDialog.cs`, and `Services/AlarmPlayer.cs`. |
-| `desktop/LiquidTimer.Core.Tests/` | xunit tests: `TimerStoreTests`, `JsonParityTests`, `SyncServiceTests`. |
+| `desktop/LiquidTimer.Core.Tests/` | xunit tests: `TimerStoreTests`, `JsonParityTests`, `SyncServiceTests`, `SseParserTests`, `HistoryMergeTests`, `SyncUpgradeTests`. |
 | `.github/workflows/desktop-build.yml` | Windows CI: tests Core, then Release builds the WPF app. |
 | `docs/SYNC.md` | Firebase sync setup, database rules, and behavior. |
 
@@ -169,28 +169,35 @@ Both clients sync a whole `AppState` snapshot through Firebase Realtime Database
 
 ### Wire format and config
 
-- The synced envelope has `schema`, `updatedAt`, `changedAt`, `deviceId`, and `state` fields (`SyncManager.swift:98-104`, `Models.cs:321-338`). `updatedAt` is a strictly increasing revision timestamp: now, or the last seen revision plus 1. `changedAt` is the Unix millisecond time of the local change (the local dirty timestamp), or 0 for a clean initial push with no local change. Envelopes missing `changedAt` (legacy) fall back to `updatedAt`.
-- iOS stores API key, database URL, sync code, and the dirty state in `UserDefaults` (`SyncManager.swift:85-96`). Desktop stores its config in `%LOCALAPPDATA%\LiquidTimer\sync.json` (`StateStorage.cs:76-95`, `StateStorage.cs:210-213`). Config and refresh tokens stay local and are never part of the synced envelope. Dirty state persists across restarts: iOS `UserDefaults` keys `dirty` (Bool) and `dirtyAtMs` (Int64), desktop `sync.json` fields `dirty` and `dirtyAtMs` (`StateStorage.cs:86-87`). It is restored on init and cleared when a push commits against an unchanged dirty snapshot or when remote state is adopted (`SyncManager.swift:167-168`, `SyncManager.swift:329-331`, `SyncManager.swift:511-517`, `SyncManager.swift:612-615`, `SyncService.cs:68-69`, `SyncService.cs:449-454`).
-- Sync codes are 12 characters from `abcdefghjkmnpqrstuvwxyz23456789` (`SyncManager.swift:234-240`). The database URL must use HTTPS, and the code format is validated (`SyncManager.swift:349-368`, `SyncManager.swift:525-528`). Desktop config parsing and generation live in `StateStorage.cs:76-170`.
-- Auth is Firebase Anonymous Auth: signUp and refresh-token endpoints (`SyncManager.swift:691-740`, `SyncService.cs:600-640`). A 401 response refreshes the token and retries once (`SyncManager.swift:631-640`, `SyncService.cs:553-565`).
+- The synced envelope has `schema`, `updatedAt`, `changedAt`, `deviceId`, and `state` fields (`SyncManager.swift`, `Models.cs:321-338`). `updatedAt` is a strictly increasing revision timestamp: now, or the last seen revision plus 1. `changedAt` is the Unix millisecond time of the local change (the local dirty timestamp), or 0 for a clean initial push with no local change. Envelopes missing `changedAt` (legacy) fall back to `updatedAt`.
+- iOS stores API key, database URL, sync code, and the dirty state in `UserDefaults` (`SyncManager.swift`). Desktop stores its config in `%LOCALAPPDATA%\LiquidTimer\sync.json` (`StateStorage.cs:76-95`, `StateStorage.cs:210-213`). Config and refresh tokens stay local and are never part of the synced envelope. Dirty state persists across restarts: iOS `UserDefaults` keys `dirty` (Bool) and `dirtyAtMs` (Int64), desktop `sync.json` fields `dirty` and `dirtyAtMs` (`StateStorage.cs:86-87`). It is restored on init and cleared when a push commits against an unchanged dirty snapshot or when remote state is adopted (`SyncManager.swift`, `SyncService.cs`).
+- Sync codes are 12 characters from `abcdefghjkmnpqrstuvwxyz23456789` (`SyncManager.swift`). The database URL must use HTTPS, and the code format is validated (`SyncManager.swift`). Desktop config parsing and generation live in `StateStorage.cs:76-170`.
+- Auth is Firebase Anonymous Auth: signUp and refresh-token endpoints (`SyncManager.swift`, `SyncService.cs`). A 401 response refreshes the token and retries once (`SyncManager.swift`, `SyncService.cs`).
 
 ### Read, write, and conflict handling
 
-- State lives at `/sync/{code}.json`, read with GET and written with PUT. Push requests send `X-Firebase-ETag: true` and `If-Match` (`SyncManager.swift:541-547`, `SyncManager.swift:567-597`, `SyncService.cs:495-547`).
-- Desktop handles an ETag mismatch (412) by re-pulling and retrying once (`SyncService.cs:410-426`). iOS reconciles ETag, snapshot state, and echo suppression in `pullAndReconcile` (`SyncManager.swift:436-497`).
-- Conflicts are last-writer-wins on the whole snapshot, so the latest timer change wins. Ordering uses the tuple `(changedAt, lowercase deviceId)`; the higher tuple wins, and equal `changedAt` goes to the lexicographically larger lowercase device id (`SyncManager.swift:480-487`, `SyncService.cs:457-467`). Envelopes missing `changedAt` fall back to `updatedAt` (`SyncManager.swift:480`, `SyncService.cs:388`). A clean local state always adopts a new remote revision; a dirty local state adopts the remote when the remote tuple is higher, otherwise sends a conditional PUT (`SyncManager.swift:486-496`, `SyncService.cs:386-407`). A push with no local change sends `changedAt: 0` (`SyncManager.swift:567-580`, `SyncService.cs:303-304`, `SyncService.cs:480-487`). A remote null result pushes the local snapshot, a pending dirty state is pushed even when the remote revision was already seen, and a client ignores its own echoed snapshot (`SyncManager.swift:438-478`, `SyncService.cs:328-383`).
-- On iOS, local saves mark the state dirty, persist it, and debounce a push for about 1 second (`SyncManager.swift:372-392`), and a timer polls every 10 seconds while sync is enabled and the app is active (`SyncManager.swift:394-400`). Desktop status values and pull/dispose behavior live in `SyncService.cs:8-17`, `SyncService.cs:24`, `SyncService.cs:248-283`, and `SyncService.cs:680-690`.
+- State lives at `/sync/{code}.json`, read with GET and written with PUT. Push requests send `X-Firebase-ETag: true` and `If-Match` (`SyncManager.swift`, `SyncService.cs`).
+- Desktop handles an ETag mismatch (412) by re-pulling and retrying once (`SyncService.cs`). iOS reconciles ETag, snapshot state, and echo suppression in `pullAndReconcile` (`SyncManager.swift`).
+- Timers, settings, and `isRunning` are last-writer-wins on the whole state, ordered by the tuple `(changedAt, lowercase deviceId)`; the higher tuple wins, and equal `changedAt` goes to the lexicographically larger lowercase device id. Envelopes missing `changedAt` fall back to `updatedAt`. A clean local state always adopts a new remote revision; a dirty local state adopts the remote when the remote tuple is higher, otherwise sends a conditional PUT. A push with no local change sends `changedAt: 0`. A remote null result pushes the local snapshot, a pending dirty state is pushed even when the remote revision was already seen, and a client ignores its own echoed snapshot.
+- Both clients merge history instead of replacing it, using the same rules; desktop's helper is `HistoryMerge`. It takes the union of both entries lists by `HistoryEntry` id (lowercase UUID), keeps the primary copy on duplicate ids, sorts ascending by `periodEnd` then id, and keeps the newest 1000 (`HistoryLimit`). The schema does not change. In local-wins conflicts, remote history is merged into local state before the conditional PUT without touching the dirty snapshot. When remote wins or clean state is adopted, local history is merged into the remote state, and if local had extra entries the merged revision is pushed back with the effective remote `changedAt`, local device id, and monotonic `updatedAt`, without clearing a newer local dirty flag. An older dirty push merges remote history too, and when remote already has a superset there is no extra push. Snapshot guards keep concurrent local edits, and a raced remote-wins fetch re-pulls with a fresh snapshot in a bounded retry.
+
+### Transport, triggers, and background flush
+
+- While sync is enabled and the client is active (iOS foreground; desktop active window), both clients hold an SSE stream on `/sync/{code}.json?auth=idToken` with `Accept: text/event-stream`, parsed by `SseParser`. `put` and `patch` events only trigger a coalesced reconcile cycle; event payloads are never applied directly. `keep-alive` updates liveness. On EOF or error the stream reconnects with backoff 1s, 2s, 5s, 10s, then 30s cap, reset on connect or event; a 401 refreshes and re-signs once; token expiry closes and reconnects; a watchdog treats about 75s of silence as dead. The stream stops on disable, background, inactive, or dispose.
+- Fallback polling runs a 10s poll only while sync is enabled and active and the stream is not connected. No periodic GETs happen while the stream is connected. Manual Sync Now still runs a cycle.
+- Local saves mark state dirty, persist `dirty` and `dirtyAtMs`, then schedule a coalesced sync in about 50ms. If a cycle is already in flight, a pending flag runs one more cycle after it. Background flush uses an iOS background task or the desktop window-deactivated flush; launch and foreground run an immediate reconcile and restart the stream. Dirty state survives suspend.
+- Desktop status values and pull/dispose behavior live in `SyncService.cs`.
 
 ### Hooks and UI
 
 - `TimerStore` exposes `onLocalSave` (`TimerStore.swift:18`), saves through `save()` (`TimerStore.swift:67-76`), applies remote state through `applyRemote` (`TimerStore.swift:80-87`), and takes a launch pending change through `takeLaunchPendingChange` (`TimerStore.swift:38-42`).
 - `LiquidTimerApp` creates the store and sync manager and injects both (`LiquidTimerApp.swift:4-20`). `ContentView` triggers `handleForeground` on `onAppear` (`ContentView.swift:67-69`) and reacts to `scenePhase` (`ContentView.swift:70-78`).
 - The Settings sync card edits API key, database URL, and sync code, offers Generate and Sync Now, and shows status (`SettingsView.swift:169-260`). Its draft state is at `SettingsView.swift:6-54`, it runs sync on appear (`SettingsView.swift:72-76`), and `syncCard` is included in the body (`SettingsView.swift:62`).
-- Desktop wires store, config, and sync in `App.xaml.cs:14-19`. `TimerStore` raises `LocalSaved` (`TimerStore.cs:23`, `TimerStore.cs:56-64`) and applies remote snapshots in `ApplyRemote` (`TimerStore.cs:677-699`). Foreground and background handling is in `MainWindow.cs:195-205`.
+- Desktop wires store, config, and sync in `App.xaml.cs:14-19`. `TimerStore` raises `LocalSaved` (`TimerStore.cs:23`, `TimerStore.cs:56-64`) and applies remote snapshots in `ApplyRemote` (`TimerStore.cs:677-699`). Foreground, background, and window-deactivated flush handling are in `MainWindow.cs`.
 
 ### Limitations
 
-- The conflict unit is the whole state snapshot, so concurrent edits to history can overwrite each other.
+- Timer, settings, and `isRunning` conflicts are still whole-state LWW, so concurrent edits to those can overwrite each other. History entries are merged by id instead of dropped.
 - The sync code is a shared secret. With the prototype database rules in `docs/SYNC.md`, any anonymous-authenticated client that knows the code can read and write that path.
 - Config and refresh tokens are local only.
 
@@ -209,11 +216,11 @@ Both clients sync a whole `AppState` snapshot through Firebase Realtime Database
 - A 250 ms `DispatcherTimer` (`MainWindow.cs:130-132`) refreshes card views every tick and calls `Store.Tick` on every fourth tick (about once per second).
 - State persists at `%LOCALAPPDATA%\LiquidTimer\state.json` (`StateStorage.cs:29-35`) with atomic writes (`StateStorage.cs:54-72`). Sync config is at `%LOCALAPPDATA%\LiquidTimer\sync.json` (`StateStorage.cs:76-170`, `StateStorage.cs:210`). `JsonCodec.cs` matches the iOS JSON shape; `JsonParityTests` guards it.
 - `MainWindow` shows the alarm overlay and drives `AlarmPlayer` (`MainWindow.cs:225-259`). `AlarmPlayer` loops `alarm.wav` through winmm `PlaySound` and stops it (`Services/AlarmPlayer.cs:31-41`). The WPF csproj links the iOS resource as content (`desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj:4-6`, `desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj:20-24`).
-- Desktop sync details are in [Sync architecture](#sync-architecture) and `SyncService.cs` (`SyncService.cs:8-17`, `SyncService.cs:24`, `SyncService.cs:248-283`, `SyncService.cs:410-426`, `SyncService.cs:495-547`, `SyncService.cs:553-565`, `SyncService.cs:600-640`). `Models.cs:321-338` defines `SyncEnvelope`; `NextUpdatedAt` is defined at `SyncService.cs:469-478`, and `SyncService.cs:266` and `SyncService.cs:299` take the sync lock.
+- Desktop sync details are in [Sync architecture](#sync-architecture) and `SyncService.cs`. `Models.cs:321-338` defines `SyncEnvelope`; `NextUpdatedAt` is defined in `SyncService.cs`, and `SyncService.cs` exposes the sync lock.
 
 ### Tests and CI
 
-- `desktop/LiquidTimer.Core.Tests` contains `TimerStoreTests`, `JsonParityTests`, and `SyncServiceTests`. All 70 tests pass in Release.
+- `desktop/LiquidTimer.Core.Tests` contains `TimerStoreTests`, `JsonParityTests`, `SyncServiceTests`, `SseParserTests`, `HistoryMergeTests`, and `SyncUpgradeTests`. All 98 tests pass in Release.
 - `.github/workflows/desktop-build.yml` runs on `windows-latest`, sets up .NET `10.0.x`, tests the Core project, then builds the WPF app in Release.
 
 ## Concurrency
@@ -230,14 +237,14 @@ The iOS code targets Swift 6 with complete strict concurrency checking.
 What is confirmed:
 
 - Static review of all iOS source, model, view, resource, `project.yml`, and `ios-build.yml` files, plus the desktop source and sync implementations.
-- Desktop Core tests pass in Release: 70 tests across `TimerStoreTests`, `JsonParityTests`, and `SyncServiceTests`; the WPF Release build succeeds, and the desktop exe launch was sanity-checked locally on Windows 11.
+- Desktop Core tests pass in Release: 98 tests across `TimerStoreTests`, `JsonParityTests`, `SyncServiceTests`, `SseParserTests`, `HistoryMergeTests`, and `SyncUpgradeTests`. The WPF Release build completes with no errors or warnings, and the desktop exe launch was verified locally on Windows 11.
 - `.github/workflows/desktop-build.yml` is configured for `windows-latest` with .NET `10.0.x` to test Core and then Release-build the WPF app.
 - Asset checks: icon PNG dimensions/color type from file bytes; `alarm.wav` has a RIFF WAVE header.
 - No secrets are stored in the repo.
 
 What is not confirmed:
 
-- No local `xcodebuild`, `swiftc`, simulator run, or device run was performed for the iOS app. The iOS `SyncManager` changes have only been statically reviewed; iOS CI compiles the app only, and there are no iOS unit, UI, or runtime tests.
+- No local `xcodebuild`, `swiftc`, simulator run, or device run was performed for the iOS app. The iOS `SyncManager`, SSE, background flush, history merge, and `ContentView` inactive-hook changes have only been statically reviewed; iOS CI compiles the app only, and there are no iOS unit, UI, or runtime tests.
 - Notification delivery, background wake-up, haptics, audio session behavior, and exact alarm timing have not been exercised on iOS at runtime.
 - Live Firebase auth, sync, and cross-device interop, including ETag/412 conflict paths against a real project, have not been verified here.
 - Whether the Swift 6 strict-concurrency build passes and whether the iOS 26 Liquid Glass APIs compile as written can only be confirmed by the CI build or a local Xcode build.

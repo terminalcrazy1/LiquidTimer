@@ -73,7 +73,7 @@ Then launch `desktop/LiquidTimer.Desktop/bin/Release/net10.0-windows/LiquidTimer
 
 ## Sync
 
-Sync is optional and off by default. You supply a free Firebase project; the apps talk to its Realtime Database over REST with anonymous auth. Both apps need the same API key, database URL, and sync code. State is stored as one whole-state snapshot, and the latest timer change wins. Setup steps, the wire protocol, and limitations are in [docs/SYNC.md](docs/SYNC.md).
+Sync is optional and off by default. You supply a free Firebase project; the apps use its Realtime Database REST API with anonymous auth and a realtime SSE stream, falling back to polling only when the stream is not connected. Both apps need the same API key, database URL, and sync code. Local saves push almost right away, and history entries merge by id while timers, settings, and the running flag are whole-state latest-change-wins. Setup steps, the wire protocol, and limitations are in [docs/SYNC.md](docs/SYNC.md).
 
 ## Project layout
 
@@ -158,7 +158,7 @@ The job installs XcodeGen, runs `xcodegen generate`, builds the `LiquidTimer` sc
 
 Desktop:
 
-- `dotnet test desktop/LiquidTimer.Core.Tests/LiquidTimer.Core.Tests.csproj -c Release` — 63 tests pass.
+- `dotnet test desktop/LiquidTimer.Core.Tests/LiquidTimer.Core.Tests.csproj -c Release` — 98 tests pass.
 - `dotnet build desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj -c Release` — builds clean.
 - The Release executable was launched locally on Windows 11 and opened a window.
 

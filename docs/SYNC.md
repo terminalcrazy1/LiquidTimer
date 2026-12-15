@@ -4,7 +4,7 @@ LiquidTimer can sync timers and history between the iOS app and the Windows desk
 
 There is no backend server to run. You bring the Firebase project, and both apps bring the same API key, database URL, and sync code.
 
-Source: `Sources/LiquidTimer/Services/SyncManager.swift` and `desktop/LiquidTimer.Core/SyncService.cs`.
+Source: `Sources/LiquidTimer/Services/SyncManager.swift`, `desktop/LiquidTimer.Core/SyncService.cs`, `HistoryMerge.cs`, and `SseParser.cs`.
 
 ## Firebase setup (Spark free plan)
 
@@ -79,6 +79,20 @@ The document body is an envelope:
 
 JSON matches Swift's `Codable` layout. Dates are ISO 8601 UTC with second precision, like `2026-12-14T09:30:00Z`. UUIDs are uppercase strings. `ResetRule` is a single-key object: `{"none":{}}`, `{"daily":{"hour":h,"minute":m}}`, `{"weekly":{"weekday":w,"hour":h,"minute":m}}`, `{"monthly":{"day":d,"hour":h,"minute":m}}`, or `{"custom":{"intervalSeconds":n,"anchor":"...Z"}}`. Timer `kind` values are `standaloneUp`, `standaloneDown`, `linkedUp`, and `linkedDown`.
 
+## Transport
+
+While sync is enabled and the app is active, both apps open an SSE stream to
+
+```text
+<databaseUrl>/sync/<syncCode>.json?auth=<idToken>
+```
+
+with `Accept: text/event-stream`. `put` and `patch` events do not apply the payload directly. They trigger a coalesced reconcile cycle that runs the normal GET, merge, and push steps below. `keep-alive` events refresh liveness.
+
+The stream reconnects on EOF or error with backoff: 1s, 2s, 5s, 10s, then 30s cap. Backoff resets on connect or on an event. A 401 refreshes the token and re-signs once. When the ID token nears expiry (`expires` minus 60s), the app closes the stream and reconnects. A watchdog treats a stream silent for about 75 seconds as dead. The stream stops on disable, background, inactive, and dispose.
+
+When the stream is not connected, the app falls back to a 10 second poll while sync is enabled and active. There are no periodic GETs while the stream is connected. "Sync Now" still runs a cycle on demand.
+
 ## Sync algorithm
 
 Every sync runs the same cycle. Both apps do this:
@@ -87,19 +101,24 @@ Every sync runs the same cycle. Both apps do this:
 2. If the document is missing or `null`, push the local state with no `If-Match`.
 3. If the remote `updatedAt` is at or below the last value seen, the app already handled that revision. It pushes pending local changes if any, otherwise reports `Synced`.
 4. If the remote `deviceId` is the app's own, it records the revision but never applies it. This handles an echo of the app's own write. If local changes are still pending, it pushes them.
-5. If the local state has no pending changes, the app adopts the remote state.
+5. If the local state has no pending changes, the app adopts the remote state. History is merged by entry `id` before adopting.
 6. If the local state is dirty, it compares two tuples: remote `(changedAt, lowercase deviceId)` against local `(changedAt, lowercase deviceId)`. A higher `changedAt` wins. On equal `changedAt`, the lexicographically larger lowercase `deviceId` wins.
-7. If the remote tuple wins, the app adopts the remote state and clears the dirty flag.
-8. Otherwise the local tuple wins, so it sends a conditional `PUT` with `If-Match: <etag>`.
-9. On HTTP 412 the app re-pulls once and retries. A second 412 reports a conflict error.
+7. If the remote tuple wins, the app adopts the remote state and merges local history into it. If local had extra entries, it pushes the merged revision without clearing newer local dirty state.
+8. Otherwise the local tuple wins. Remote history is merged into the local state before the app sends a conditional `PUT` with `If-Match: <etag>`. The dirty snapshot is preserved.
+9. On HTTP 412 the app re-pulls once and retries. A second 412 reports a conflict error. A raced remote-wins fetch re-pulls with a fresh snapshot, bounded to a small retry count.
 
-This is last-change-wins on the whole state: the latest timer change wins, even if a stale offline push arrives after it. There is no field merge.
+Timers, settings, and `isRunning` stay whole-state last-change-wins. History is a union by `HistoryEntry` `id`: duplicate entries keep the primary copy, entries sort by `periodEnd` ascending then `id` string ascending, and the result is capped to the newest 1000 (`HistoryLimit`). The schema does not change. An own echo or a remote already holding a superset does not trigger an extra push, so merges do not loop.
+
+### History merge
+
+History entries have lowercase UUID `id` values, so merging is deterministic across devices. Each entry appears once, even if both devices edited history at the same time.
 
 ### When sync runs
 
-- Every local save marks the state dirty and schedules a push after a 1 second debounce.
-- While sync is enabled and the app is active, it polls every 10 seconds. Polls stop when sync is disabled or the app goes to the background.
-- Sync also runs on launch and when the app returns to the foreground.
+- Every local save marks the state dirty, persists `dirty` and `dirtyAtMs`, and schedules a coalesced sync after about 50ms. If a cycle is already running, a pending flag runs one more cycle after it.
+- While sync is enabled and the app is active, the app keeps an SSE stream open. The 10 second fallback poll runs only when the stream is not connected. Both stop when sync is disabled or the app goes to the background.
+- The app flushes pending changes when it goes to the background: an iOS background task on iOS, a window-deactivated flush on desktop. Dirty state survives suspension.
+- Sync also runs on launch and when the app returns to the foreground, which also restarts the stream.
 - "Sync Now" runs a cycle on demand.
 
 ### Status
@@ -121,8 +140,9 @@ Each device keeps its own `deviceId`, refresh token, last remote `updatedAt`, la
 
 ## Limitations
 
-- Last-change-wins covers the whole state. A push overwrites the other device's timers, settings, and history.
-- If two devices edit history or timers at the same time, one device's edits can be dropped. The latest change wins: the device whose change has the later `changedAt` wins, with the larger lowercase `deviceId` breaking equal timestamps. A stale offline push cannot overwrite a newer change.
+- Timers, settings, and `isRunning` are whole-state last-change-wins. A push overwrites the other device's timers, settings, and running flag.
+- History entries are merged by `id`, so entries from concurrent edits are not dropped. Duplicate entries keep one copy and the merged list keeps the newest 1000.
+- The latest timer change wins: the device whose change has the later `changedAt` wins, with the larger lowercase `deviceId` breaking equal timestamps. A stale offline push cannot overwrite a newer change.
 - Dirty state persists across restarts, so an edit made while offline is pushed once the app syncs again.
 - The sync code is a shared secret. Anyone with the code, the database URL, and the API key can read and write the document.
 - Anonymous auth creates users, not accounts tied to a person. The database rules above allow any anonymous user; they do not grant ownership per user or per sync code.
