@@ -200,8 +200,9 @@ public sealed class MainWindow : Window
 
     private void OnDeactivated(object? sender, EventArgs e)
     {
-        _app.Sync.SetActive(false);
+        // Persist any pending local save before deactivating so SetActive(false) flushes it.
         _app.Store.HandleBackground();
+        _app.Sync.SetActive(false);
     }
 
     private void OnClosed(object? sender, EventArgs e)

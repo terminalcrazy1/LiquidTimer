@@ -19,20 +19,36 @@ public sealed record SyncStatus(SyncStatusKind Kind, string Message);
 /// <summary>
 /// Firebase Realtime Database sync over its REST API with anonymous auth.
 /// Protocol matches the iOS SyncManager: doc {databaseUrl}/sync/{syncCode}.json?auth=idToken,
-/// envelope {schema,updatedAt,deviceId,state}. Last-writer-wins on whole AppState.
+/// envelope {schema,updatedAt,deviceId,state}. Last-writer-wins on whole AppState, with
+/// entry-id union merge for history. Desktop pushes promptly on local saves and listens
+/// to the RTDB SSE stream, falling back to polling only while the stream is unavailable.
 /// </summary>
 public sealed class SyncService : IDisposable
 {
     private const string SignUpUrlBase = "https://identitytoolkit.googleapis.com/v1/accounts:signUp";
     private const string RefreshUrlBase = "https://securetoken.googleapis.com/v1/token";
 
+    private static readonly TimeSpan[] DefaultReconnectDelays =
+    [
+        TimeSpan.FromSeconds(1),
+        TimeSpan.FromSeconds(2),
+        TimeSpan.FromSeconds(5),
+        TimeSpan.FromSeconds(10),
+        TimeSpan.FromSeconds(30),
+    ];
+
     private readonly TimerStore _store;
     private readonly ISyncConfigStore _configStore;
     private readonly HttpClient _http;
     private readonly Func<DateTimeOffset> _clock;
     private readonly TimeSpan _debounceDelay;
+    private readonly TimeSpan _pollInterval;
+    private readonly TimeSpan _streamLivenessTimeout;
+    private readonly IReadOnlyList<TimeSpan> _reconnectDelays;
+    private readonly Func<TimeSpan, CancellationToken, Task> _delay;
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private readonly object _statusLock = new();
+    private readonly object _cycleLock = new();
+    private readonly object _streamLifecycleLock = new();
 
     private string? _idToken;
     private DateTimeOffset _idTokenExpiresAt = DateTimeOffset.MinValue;
@@ -41,12 +57,21 @@ public sealed class SyncService : IDisposable
     private CancellationTokenSource? _debounceCts;
     private CancellationTokenSource? _pollCts;
     private Task? _pollTask;
-    private bool _active;
-    private bool _disposed;
+    private CancellationTokenSource? _streamCts;
+    private Task? _streamTask;
+    private string? _streamConfigSignature;
+    private bool _cycleRunning;
+    private bool _cyclePending;
+    private Task? _cycleTask;
+    private bool _knownEnabled;
+    private volatile bool _streamConnected;
+    private volatile bool _active;
+    private volatile bool _disposed;
     private SyncStatus _status;
 
     public SyncConfig Config { get; }
     public SyncStatus Status => _status;
+    public bool IsStreamConnected => _streamConnected;
 
     public event Action<SyncStatus>? StatusChanged;
     public event Action? ConfigChanged;
@@ -57,21 +82,32 @@ public sealed class SyncService : IDisposable
         ISyncConfigStore configStore,
         HttpMessageHandler? handler = null,
         Func<DateTimeOffset>? clock = null,
-        TimeSpan? debounceDelay = null)
+        TimeSpan? debounceDelay = null,
+        TimeSpan? pollInterval = null,
+        TimeSpan? streamLivenessTimeout = null,
+        IReadOnlyList<TimeSpan>? streamReconnectDelays = null,
+        Func<TimeSpan, CancellationToken, Task>? delay = null)
     {
         _store = store;
         Config = config;
         _configStore = configStore;
         _http = handler is null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
-        _debounceDelay = debounceDelay ?? TimeSpan.FromSeconds(1);
+        _debounceDelay = debounceDelay ?? TimeSpan.FromMilliseconds(50);
+        _pollInterval = pollInterval ?? TimeSpan.FromSeconds(10);
+        _streamLivenessTimeout = streamLivenessTimeout ?? TimeSpan.FromSeconds(75);
+        _reconnectDelays = streamReconnectDelays ?? DefaultReconnectDelays;
+        _delay = delay ?? ((duration, token) => Task.Delay(duration, token));
         _dirty = config.Dirty;
         _dirtyAtMs = config.Dirty ? config.DirtyAtMs : 0;
+        _knownEnabled = config.Enabled;
         _status = new SyncStatus(config.Enabled ? SyncStatusKind.Idle : SyncStatusKind.Disabled, config.Enabled ? "Idle" : "Sync disabled");
         _store.LocalSaved += OnLocalSave;
     }
 
     private long NowMs() => _clock().ToUnixTimeMilliseconds();
+
+    private Task DelayAsync(TimeSpan duration, CancellationToken token) => _delay(duration, token);
 
     private void SetStatus(SyncStatusKind kind, string message)
     {
@@ -92,33 +128,57 @@ public sealed class SyncService : IDisposable
         _idTokenExpiresAt = DateTimeOffset.MinValue;
     }
 
+    private string ConfigSignature() =>
+        $"{Config.ApiKey}\u0001{Config.DatabaseUrl}\u0001{Config.SyncCode}";
+
     /// <summary>Call after UI edits Config. Persists and reacts to enable/disable.</summary>
     public void OnConfigChanged()
     {
-        var wasEnabled = Config.Enabled;
+        var nowEnabled = Config.Enabled;
+        var wasEnabled = _knownEnabled;
+        _knownEnabled = nowEnabled;
         SaveConfig();
-        if (!Config.Enabled)
+        if (!nowEnabled)
         {
             ResetTokenCache();
-            StopPolling();
+            CancelDebounce();
+            StopFallbackPolling();
+            StopStream();
             SetStatus(SyncStatusKind.Disabled, "Sync disabled");
+            return;
         }
-        else if (!wasEnabled)
+
+        var signature = ConfigSignature();
+        if (!wasEnabled)
         {
             ResetTokenCache();
             if (_active)
             {
-                StartPolling();
+                StartStream();
+                StartFallbackPolling();
                 _ = PullSafeAsync();
             }
             else
             {
                 SetStatus(SyncStatusKind.Idle, "Idle");
             }
+            return;
+        }
+
+        if (_active && signature != _streamConfigSignature)
+        {
+            // Enabled config changed while active: reconnect stream with new endpoint/token.
+            ResetTokenCache();
+            StartStream();
+            StartFallbackPolling();
+            _ = PullSafeAsync();
         }
     }
 
-    /// <summary>Active means app foregrounded: poll every 10s while enabled.</summary>
+    /// <summary>
+    /// Active means app foregrounded/visible. Starts SSE stream + fallback poll when enabled;
+    /// deactivation stops the stream and best-effort flushes any dirty local state.
+    /// </summary>
     public void SetActive(bool active)
     {
         _active = active;
@@ -126,7 +186,8 @@ public sealed class SyncService : IDisposable
         {
             if (Config.Enabled)
             {
-                StartPolling();
+                StartStream();
+                StartFallbackPolling();
                 _ = PullSafeAsync();
             }
             else
@@ -136,44 +197,302 @@ public sealed class SyncService : IDisposable
         }
         else
         {
-            StopPolling();
+            CancelDebounce();
+            StopStream();
+            StopFallbackPolling();
+            if (Config.Enabled && _dirty)
+            {
+                _ = FlushSafeAsync();
+            }
         }
     }
 
-    private void StartPolling()
+    // MARK: - Stream lifecycle
+
+    private void StartStream()
     {
-        StopPolling();
+        StopStream();
+        if (_disposed || !Config.Enabled || !_active)
+        {
+            return;
+        }
+        Config.Normalize();
+        if (SyncConfig.ConfigurationError(Config) is not null)
+        {
+            return;
+        }
         var cts = new CancellationTokenSource();
-        _pollCts = cts;
-        _pollTask = PollLoopAsync(cts.Token);
+        lock (_streamLifecycleLock)
+        {
+            _streamCts = cts;
+            _streamConnected = false;
+            _streamConfigSignature = ConfigSignature();
+        }
+        _streamTask = StreamLoopAsync(cts);
     }
 
-    private void StopPolling()
+    private void StopStream()
     {
+        CancellationTokenSource? cts;
+        lock (_streamLifecycleLock)
+        {
+            _streamConnected = false;
+            _streamConfigSignature = null;
+            cts = _streamCts;
+            _streamCts = null;
+            _streamTask = null;
+        }
         try
         {
-            _pollCts?.Cancel();
+            cts?.Cancel();
         }
         catch
         {
             // ignore
         }
-        _pollCts = null;
-        _pollTask = null;
     }
 
-    private async Task PollLoopAsync(CancellationToken token)
+    private void SetStreamConnected(CancellationTokenSource cts, bool connected)
+    {
+        lock (_streamLifecycleLock)
+        {
+            if (ReferenceEquals(_streamCts, cts))
+            {
+                _streamConnected = connected;
+            }
+        }
+    }
+
+    private async Task StreamLoopAsync(CancellationTokenSource cts)
+    {
+        var token = cts.Token;
+        var attempt = 0;
+        try
+        {
+            while (!token.IsCancellationRequested && !_disposed && Config.Enabled && _active)
+            {
+                Config.Normalize();
+                if (SyncConfig.ConfigurationError(Config) is not null)
+                {
+                    break;
+                }
+
+                var tokenExpired = false;
+                try
+                {
+                    using var response = await ConnectStreamAsync(token);
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        throw new InvalidOperationException($"Stream HTTP {(int)response.StatusCode}");
+                    }
+                    SetStreamConnected(cts, true);
+                    attempt = 0;
+                    tokenExpired = await ReadStreamAsync(response, token);
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (OperationCanceledException)
+                {
+                    // Connection aborted; fall through to reconnect.
+                }
+                catch (Exception)
+                {
+                    // Network/HTTP stream failure; fall through to reconnect with backoff.
+                }
+                finally
+                {
+                    SetStreamConnected(cts, false);
+                }
+
+                if (token.IsCancellationRequested || _disposed || !Config.Enabled || !_active)
+                {
+                    break;
+                }
+                if (tokenExpired)
+                {
+                    // Reconnect immediately; GetIdTokenAsync refreshes the expiring token.
+                    continue;
+                }
+                if (_reconnectDelays.Count == 0)
+                {
+                    continue;
+                }
+                var delay = _reconnectDelays[Math.Min(attempt, _reconnectDelays.Count - 1)];
+                attempt++;
+                try
+                {
+                    await DelayAsync(delay, token);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            lock (_streamLifecycleLock)
+            {
+                if (ReferenceEquals(_streamCts, cts))
+                {
+                    _streamConnected = false;
+                }
+            }
+            cts.Dispose();
+        }
+    }
+
+    private async Task<HttpResponseMessage> ConnectStreamAsync(CancellationToken token)
+    {
+        var idToken = await GetIdTokenAsync();
+        var response = await SendStreamOnceAsync(idToken, token);
+        if (response.StatusCode == HttpStatusCode.Unauthorized)
+        {
+            response.Dispose();
+            ResetTokenCache();
+            var refreshed = await GetIdTokenAsync();
+            response = await SendStreamOnceAsync(refreshed, token);
+        }
+        return response;
+    }
+
+    private async Task<HttpResponseMessage> SendStreamOnceAsync(string idToken, CancellationToken token)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, DocUrl(idToken));
+        request.Headers.TryAddWithoutValidation("Accept", "text/event-stream");
+        return await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+    }
+
+    /// <summary>
+    /// Reads SSE lines until EOF, liveness timeout, token expiry, or cancellation.
+    /// Returns true when the cached token is (or just became) expired and the caller should
+    /// reconnect immediately with a refreshed token.
+    /// </summary>
+    private async Task<bool> ReadStreamAsync(HttpResponseMessage response, CancellationToken token)
+    {
+        var stream = await response.Content.ReadAsStreamAsync(token);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        var parser = new SseParser();
+        while (!token.IsCancellationRequested)
+        {
+            var expiryAt = _idTokenExpiresAt - TimeSpan.FromSeconds(60);
+            var expiryRemaining = expiryAt - _clock();
+            if (expiryRemaining <= TimeSpan.Zero)
+            {
+                return true;
+            }
+            var timeout = expiryRemaining < _streamLivenessTimeout ? expiryRemaining : _streamLivenessTimeout;
+            if (timeout <= TimeSpan.Zero)
+            {
+                return true;
+            }
+
+            using var raceCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var readTask = reader.ReadLineAsync(raceCts.Token).AsTask();
+            var delayTask = DelayAsync(timeout, raceCts.Token);
+            var completed = await Task.WhenAny(readTask, delayTask);
+            if (completed == delayTask)
+            {
+                raceCts.Cancel();
+                Observe(readTask);
+                if (token.IsCancellationRequested)
+                {
+                    return false;
+                }
+                // Timeout: expired token reconnects immediately, staleness reconnects with backoff.
+                return _clock() >= expiryAt;
+            }
+
+            raceCts.Cancel();
+            Observe(delayTask);
+            string? line;
+            try
+            {
+                line = await readTask;
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return false;
+            }
+            if (line is null)
+            {
+                return false;
+            }
+
+            if (parser.FeedLine(line) is { } ev)
+            {
+                // Never apply SSE payloads directly: any put/patch conservatively triggers
+                // a coalesced reconcile cycle using the existing GET/ETag/PUT logic.
+                if (ev.Kind is SseEventKind.Put or SseEventKind.Patch)
+                {
+                    ScheduleCoalescedPush(TimeSpan.Zero);
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void Observe(Task task)
+    {
+        _ = task.ContinueWith(
+            t => { _ = t.Exception; },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    // MARK: - Fallback polling
+
+    private void StartFallbackPolling()
+    {
+        StopFallbackPolling();
+        if (_disposed || !Config.Enabled || !_active)
+        {
+            return;
+        }
+        var cts = new CancellationTokenSource();
+        _pollCts = cts;
+        _pollTask = FallbackPollLoopAsync(cts.Token);
+    }
+
+    private void StopFallbackPolling()
+    {
+        var cts = _pollCts;
+        _pollCts = null;
+        _pollTask = null;
+        try
+        {
+            cts?.Cancel();
+        }
+        catch
+        {
+            // ignore
+        }
+    }
+
+    private async Task FallbackPollLoopAsync(CancellationToken token)
     {
         try
         {
             while (!token.IsCancellationRequested)
             {
-                await Task.Delay(TimeSpan.FromSeconds(10), token);
+                await DelayAsync(_pollInterval, token);
                 if (token.IsCancellationRequested)
                 {
                     break;
                 }
-                await PullAsync();
+                if (_disposed || !Config.Enabled || !_active)
+                {
+                    break;
+                }
+                if (_streamConnected)
+                {
+                    // Connected stream is the source of truth: no periodic poll GETs.
+                    continue;
+                }
+                await PullSafeAsync();
             }
         }
         catch (OperationCanceledException)
@@ -181,6 +500,8 @@ public sealed class SyncService : IDisposable
             // stopped
         }
     }
+
+    // MARK: - Immediate/coalesced local push
 
     private void OnLocalSave()
     {
@@ -197,22 +518,43 @@ public sealed class SyncService : IDisposable
         {
             return;
         }
-        ScheduleDebouncedPush();
+        if (_active)
+        {
+            ScheduleCoalescedPush(_debounceDelay);
+        }
     }
 
-    private void ScheduleDebouncedPush()
+    private void ScheduleCoalescedPush(TimeSpan delay)
     {
+        if (_disposed || !Config.Enabled || !_active)
+        {
+            return;
+        }
         _debounceCts?.Cancel();
         var cts = new CancellationTokenSource();
         _debounceCts = cts;
-        _ = DebouncedPushAsync(cts.Token);
+        _ = CoalescedTriggerAsync(delay, cts.Token);
     }
 
-    private async Task DebouncedPushAsync(CancellationToken token)
+    private void CancelDebounce()
+    {
+        var cts = _debounceCts;
+        _debounceCts = null;
+        try
+        {
+            cts?.Cancel();
+        }
+        catch
+        {
+            // ignore
+        }
+    }
+
+    private async Task CoalescedTriggerAsync(TimeSpan delay, CancellationToken token)
     {
         try
         {
-            await Task.Delay(_debounceDelay, token);
+            await DelayAsync(delay, token);
         }
         catch (OperationCanceledException)
         {
@@ -222,7 +564,11 @@ public sealed class SyncService : IDisposable
         {
             return;
         }
-        await PullAsync();
+        if (!Config.Enabled || !_active)
+        {
+            return;
+        }
+        await PullSafeAsync();
     }
 
     // MARK: - Public sync entry points
@@ -244,6 +590,43 @@ public sealed class SyncService : IDisposable
         }
     }
 
+    private async Task FlushSafeAsync()
+    {
+        try
+        {
+            await FlushAsync();
+        }
+        catch
+        {
+            // best-effort background flush
+        }
+    }
+
+    /// <summary>Best-effort flush of pending dirty local state (used on deactivation/background).</summary>
+    public async Task FlushAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        if (!Config.Enabled)
+        {
+            SetStatus(SyncStatusKind.Disabled, "Sync disabled");
+            return;
+        }
+        if (!_dirty)
+        {
+            return;
+        }
+        Config.Normalize();
+        if (SyncConfig.ConfigurationError(Config) is { } configError)
+        {
+            SetStatus(SyncStatusKind.Error, configError);
+            return;
+        }
+        await PullSafeAsync();
+    }
+
     /// <summary>Conflict-resolving sync cycle: GET remote, adopt if newer, else conditional PUT.</summary>
     public async Task PullAsync()
     {
@@ -262,24 +645,79 @@ public sealed class SyncService : IDisposable
             SetStatus(SyncStatusKind.Error, configError);
             return;
         }
+        await RequestCycleAsync();
+    }
 
-        await _gate.WaitAsync();
+    /// <summary>
+    /// Runs at most one sync cycle at a time. Callers arriving while a cycle is running set a
+    /// pending flag and share the same in-flight loop, which runs one more cycle when done.
+    /// </summary>
+    private Task RequestCycleAsync()
+    {
+        lock (_cycleLock)
+        {
+            if (_disposed)
+            {
+                return Task.CompletedTask;
+            }
+            if (_cycleRunning)
+            {
+                _cyclePending = true;
+                return _cycleTask ?? Task.CompletedTask;
+            }
+            _cycleRunning = true;
+            var task = CycleLoopAsync();
+            _cycleTask = task;
+            return task;
+        }
+    }
+
+    private async Task CycleLoopAsync()
+    {
         try
         {
-            SetStatus(SyncStatusKind.Syncing, "Syncing…");
-            await PullOnceCoreAsync(allowRetryOn412: true);
-        }
-        catch (OperationCanceledException)
-        {
-            SetStatus(SyncStatusKind.Idle, "Idle");
+            while (true)
+            {
+                lock (_cycleLock)
+                {
+                    _cyclePending = false;
+                }
+                await _gate.WaitAsync();
+                try
+                {
+                    SetStatus(SyncStatusKind.Syncing, "Syncing…");
+                    await PullOnceCoreAsync(allowRetryOn412: true);
+                }
+                catch (OperationCanceledException)
+                {
+                    SetStatus(SyncStatusKind.Idle, "Idle");
+                }
+                catch (Exception ex)
+                {
+                    SetStatus(SyncStatusKind.Error, ex.Message);
+                }
+                finally
+                {
+                    _gate.Release();
+                }
+
+                lock (_cycleLock)
+                {
+                    if (!_cyclePending || _disposed)
+                    {
+                        _cycleRunning = false;
+                        return;
+                    }
+                }
+            }
         }
         catch (Exception ex)
         {
+            lock (_cycleLock)
+            {
+                _cycleRunning = false;
+            }
             SetStatus(SyncStatusKind.Error, ex.Message);
-        }
-        finally
-        {
-            _gate.Release();
         }
     }
 
@@ -350,10 +788,14 @@ public sealed class SyncService : IDisposable
         if (env.UpdatedAt <= Config.LastRemoteUpdatedAt)
         {
             // Already seen this revision (includes our own echo). Push any pending local changes
-            // conditionally, mirroring iOS SyncManager.pullAndReconcile.
+            // conditionally, merging remote history into local first when remote is another device.
             if (_dirty)
             {
                 var pendingSnapshot = _dirtyAtMs;
+                if (env.DeviceId != Config.DeviceId)
+                {
+                    MergeLocalHistoryWithRemote(env.State.History);
+                }
                 var pendingEnvelope = BuildEnvelope(pendingSnapshot, env.UpdatedAt);
                 await ConditionalPutAsync(pendingEnvelope, etag ?? Config.LastRemoteETag, allowRetryOn412, pendingSnapshot);
             }
@@ -366,7 +808,7 @@ public sealed class SyncService : IDisposable
 
         if (env.DeviceId == Config.DeviceId)
         {
-            // Newer echo of our own write (e.g. local bookmarks were lost): record, never apply.
+            // Newer echo of our own write (e.g. local bookmarks were lost): record, never apply/merge.
             Config.LastRemoteUpdatedAt = env.UpdatedAt;
             Config.LastRemoteETag = etag;
             SaveConfig();
@@ -389,7 +831,14 @@ public sealed class SyncService : IDisposable
 
         if (!isDirty || CompareConflictTuple(remoteChangedAt, env.DeviceId, dirtySnapshot, Config.DeviceId) > 0)
         {
-            // Remote wins by (changedAt, deviceId) or local is clean -> adopt remote without marking dirty.
+            // Remote wins by (changedAt, deviceId) or local is clean -> adopt remote with history union,
+            // keeping remote copies on duplicate ids. Push merged revision only if local had extra entries.
+            var localHistory = _store.State.History;
+            var remoteHistory = env.State.History ?? [];
+            var mergedHistory = HistoryMerge.Merge(remoteHistory, localHistory);
+            var hasLocalExtras = HasExtras(localHistory, remoteHistory);
+            var mergedState = WithHistory(env.State, mergedHistory);
+
             Config.LastRemoteUpdatedAt = env.UpdatedAt;
             Config.LastRemoteETag = etag;
             if (_dirtyAtMs == dirtySnapshot)
@@ -397,14 +846,100 @@ public sealed class SyncService : IDisposable
                 ClearDirty();
             }
             SaveConfig();
-            _store.ApplyRemote(env.State, _clock());
+            _store.ApplyRemote(mergedState, _clock());
+
+            if (hasLocalExtras)
+            {
+                var mergedEnvelope = BuildEnvelope(
+                    changedAt: remoteChangedAt,
+                    remoteUpdatedAt: env.UpdatedAt,
+                    state: mergedState);
+                var putResult = await SendPutAsync(mergedEnvelope, ifMatch: etag);
+                if (putResult.StatusCode == HttpStatusCode.PreconditionFailed)
+                {
+                    if (allowRetryOn412)
+                    {
+                        await PullOnceCoreAsync(allowRetryOn412: false);
+                        return;
+                    }
+                    throw new InvalidOperationException("Sync conflict (HTTP 412) persisted after retry");
+                }
+                if (!putResult.Success)
+                {
+                    throw new InvalidOperationException($"HTTP {(int)putResult.StatusCode}: {putResult.Body}");
+                }
+                // Snapshot 0 preserves any newer local edit made during the push.
+                CommitPush(mergedEnvelope, putResult.ETag, snapshotDirtyAt: 0);
+                return;
+            }
+
             SetStatus(SyncStatusKind.Synced, "Synced");
             return;
         }
 
-        // Local dirty and wins (or ties with larger deviceId) -> conditional PUT must win or surface conflict.
+        // Local dirty and wins (or ties with larger deviceId) -> merge remote history into local,
+        // then conditional PUT must win or surface conflict. Suppressed apply keeps dirty/dirtyAt.
+        MergeLocalHistoryWithRemote(env.State.History);
         var localEnvelope = BuildEnvelope(dirtySnapshot, env.UpdatedAt);
         await ConditionalPutAsync(localEnvelope, etag, allowRetryOn412, dirtySnapshot);
+    }
+
+    private void MergeLocalHistoryWithRemote(IReadOnlyList<HistoryEntry>? remoteHistory)
+    {
+        var localState = _store.State;
+        var localHistory = localState.History ?? [];
+        var merged = HistoryMerge.Merge(localHistory, remoteHistory ?? []);
+        if (HistorySequenceEquals(localHistory, merged))
+        {
+            return;
+        }
+        var mergedState = WithHistory(localState, merged);
+        _store.ApplyRemote(mergedState, _clock());
+    }
+
+    private static AppState WithHistory(AppState source, List<HistoryEntry> history) => new()
+    {
+        Units = source.Units,
+        History = history,
+        IsRunning = source.IsRunning,
+        SoundEnabled = source.SoundEnabled,
+        HasSeeded = source.HasSeeded,
+    };
+
+    private static bool HistorySequenceEquals(IReadOnlyList<HistoryEntry> a, IReadOnlyList<HistoryEntry> b)
+    {
+        if (a.Count != b.Count)
+        {
+            return false;
+        }
+        for (var i = 0; i < a.Count; i++)
+        {
+            if (a[i].Id != b[i].Id)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool HasExtras(IReadOnlyList<HistoryEntry> local, IReadOnlyList<HistoryEntry> remote)
+    {
+        var remoteIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in remote)
+        {
+            if (entry is not null)
+            {
+                remoteIds.Add(HistoryMerge.EntryKey(entry));
+            }
+        }
+        foreach (var entry in local)
+        {
+            if (entry is not null && !remoteIds.Contains(HistoryMerge.EntryKey(entry)))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private async Task ConditionalPutAsync(
@@ -477,13 +1012,13 @@ public sealed class SyncService : IDisposable
         return updatedAt;
     }
 
-    private SyncEnvelope BuildEnvelope(long changedAt, long? remoteUpdatedAt = null) => new()
+    private SyncEnvelope BuildEnvelope(long changedAt, long? remoteUpdatedAt = null, AppState? state = null) => new()
     {
         Schema = 1,
         UpdatedAt = NextUpdatedAt(remoteUpdatedAt),
         ChangedAt = changedAt,
         DeviceId = Config.DeviceId,
-        State = _store.State,
+        State = state ?? _store.State,
     };
 
     private string DocUrl(string idToken)
@@ -685,8 +1220,9 @@ public sealed class SyncService : IDisposable
         }
         _disposed = true;
         _store.LocalSaved -= OnLocalSave;
-        _debounceCts?.Cancel();
-        StopPolling();
+        CancelDebounce();
+        StopStream();
+        StopFallbackPolling();
         _http.Dispose();
     }
 }

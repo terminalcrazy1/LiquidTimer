@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import UIKit
 
 enum SyncStatus: Equatable, Sendable {
     case disabled
@@ -48,6 +49,75 @@ enum SyncError: Error, Equatable, LocalizedError {
     }
 }
 
+/// One Server-Sent Event frame (event name + newline-joined data lines).
+struct SseEvent: Equatable, Sendable {
+    var event: String
+    var data: String
+}
+
+/// Incremental SSE line parser matching the desktop C# implementation.
+/// Feed newline-stripped lines; comments and unknown fields are ignored,
+/// a blank line dispatches the accumulated event (default name "message").
+struct SseParser: Sendable {
+    private var eventName = ""
+    private var dataLines: [String] = []
+    private var hasData = false
+
+    mutating func feed(line rawLine: String) -> [SseEvent] {
+        var line = rawLine
+        if line.hasSuffix("\r") {
+            line.removeLast()
+        }
+        if line.isEmpty {
+            return dispatch()
+        }
+        if line.hasPrefix(":") {
+            return []
+        }
+        guard let colonIndex = line.firstIndex(of: ":") else {
+            switch line {
+            case "data":
+                appendData("")
+            case "event":
+                eventName = ""
+            default:
+                break
+            }
+            return []
+        }
+        let field = String(line[..<colonIndex])
+        var value = String(line[line.index(after: colonIndex)...])
+        if value.hasPrefix(" ") {
+            value.removeFirst()
+        }
+        switch field {
+        case "event":
+            eventName = value
+        case "data":
+            appendData(value)
+        default:
+            break
+        }
+        return []
+    }
+
+    private mutating func appendData(_ value: String) {
+        dataLines.append(value)
+        hasData = true
+    }
+
+    private mutating func dispatch() -> [SseEvent] {
+        defer {
+            eventName = ""
+            dataLines.removeAll(keepingCapacity: true)
+            hasData = false
+        }
+        guard hasData else { return [] }
+        let name = eventName.isEmpty ? "message" : eventName
+        return [SseEvent(event: name, data: dataLines.joined(separator: "\n"))]
+    }
+}
+
 /// Free sync over Firebase Realtime Database REST (anonymous auth + pairing code).
 /// Wire protocol is shared with the desktop client; see implementer-MEMORY.md.
 @MainActor
@@ -77,10 +147,33 @@ final class SyncManager: ObservableObject {
     private var dirtyAtMs: Int64 = 0
 
     // Loop control.
+    private var isActive = true
     private var isSyncing = false
     private var pendingResync = false
+    private var syncTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private var debounceTask: Task<Void, Never>?
+
+    // SSE stream state.
+    private enum StreamAttempt: Sendable, Equatable {
+        case connected
+        case disconnected
+        case unauthorized
+        case failed
+    }
+
+    private var streamTask: Task<Void, Never>?
+    private var streamConnectionTask: Task<StreamAttempt, Never>?
+    private var streamWatchdogTask: Task<Void, Never>?
+    private var streamGeneration = 0
+    private var streamConnected = false
+    private var streamLastActivity = Date()
+
+    // Auth request coalescing.
+    private var authTask: Task<String, Error>?
+
+    // Background flush task identifier.
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 
     private enum Key {
         static let enabled = "enabled"
@@ -196,8 +289,10 @@ final class SyncManager: ObservableObject {
         if value {
             handleForeground()
         } else {
+            stopStream()
             stopPolling()
             debounceTask?.cancel()
+            debounceTask = nil
             pendingResync = false
             status = .disabled
         }
@@ -209,6 +304,7 @@ final class SyncManager: ObservableObject {
         apiKey = trimmed
         persistConfig()
         invalidateAuth(clearRefresh: true)
+        restartStream()
     }
 
     func setDatabaseUrl(_ raw: String) {
@@ -218,6 +314,7 @@ final class SyncManager: ObservableObject {
         persistConfig()
         invalidateAuth(clearRefresh: true)
         resetRemoteBookmarks()
+        restartStream()
     }
 
     func setSyncCode(_ raw: String) {
@@ -226,6 +323,7 @@ final class SyncManager: ObservableObject {
         syncCode = normalized
         persistConfig()
         resetRemoteBookmarks()
+        restartStream()
     }
 
     // MARK: - Public actions
@@ -243,23 +341,37 @@ final class SyncManager: ObservableObject {
     }
 
     func handleForeground() {
+        isActive = true
         guard enabled else {
             status = .disabled
             return
         }
         startPolling()
+        startStream()
         syncNow()
     }
 
-    func handleBackground() {
+    /// App became inactive (transiently not visible): stop stream + fallback poll without flushing.
+    func handleInactive() {
+        isActive = false
+        stopStream()
         stopPolling()
         debounceTask?.cancel()
-        if enabled, dirty, configurationError() == nil {
-            syncNow()
+        debounceTask = nil
+    }
+
+    func handleBackground() {
+        isActive = false
+        stopStream()
+        stopPolling()
+        debounceTask?.cancel()
+        debounceTask = nil
+        if enabled, configurationError() == nil, dirty || isSyncing {
+            beginBackgroundFlush()
         }
     }
 
-    /// Manual "Sync Now" and debounced push entry point. Serializes network work.
+    /// Manual "Sync Now" and coalesced push/reconcile entry point. Serializes network work.
     func syncNow() {
         if isSyncing {
             pendingResync = true
@@ -274,17 +386,20 @@ final class SyncManager: ObservableObject {
             return
         }
         isSyncing = true
-        Task { @MainActor [weak self] in
+        syncTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.runCycle()
-            self.isSyncing = false
-            if self.pendingResync {
-                self.pendingResync = false
-                if self.enabled, self.configurationError() == nil {
-                    self.syncNow()
-                }
-            }
+            await self.runSerializedCycles()
         }
+    }
+
+    private func runSerializedCycles() async {
+        repeat {
+            pendingResync = false
+            await runCycle()
+        } while pendingResync && enabled && configurationError() == nil && !Task.isCancelled
+        pendingResync = false
+        isSyncing = false
+        syncTask = nil
     }
 
     // MARK: - Config helpers
@@ -340,6 +455,8 @@ final class SyncManager: ObservableObject {
     private func invalidateAuth(clearRefresh: Bool) {
         idToken = nil
         tokenExpiresAt = nil
+        authTask?.cancel()
+        authTask = nil
         if clearRefresh {
             refreshToken = nil
             defaults.removeObject(forKey: Key.refreshToken)
@@ -373,15 +490,16 @@ final class SyncManager: ObservableObject {
         dirty = true
         dirtyAtMs = Self.nowMs()
         persistDirtyState()
-        guard enabled else { return }
-        scheduleDebouncedPush()
+        guard enabled, isActive else { return }
+        scheduleCoalescedSync()
     }
 
-    private func scheduleDebouncedPush() {
+    /// Coalesces local saves and remote stream events into one quick reconcile (~50ms).
+    private func scheduleCoalescedSync() {
         debounceTask?.cancel()
         debounceTask = Task { @MainActor [weak self] in
             do {
-                try await Task.sleep(for: .milliseconds(1000))
+                try await Task.sleep(for: .milliseconds(50))
             } catch {
                 return
             }
@@ -401,8 +519,10 @@ final class SyncManager: ObservableObject {
                 } catch {
                     break
                 }
-                guard let self, !Task.isCancelled, self.enabled else { break }
-                self.syncNow()
+                guard let self, !Task.isCancelled, self.enabled, self.isActive else { break }
+                if !self.streamConnected {
+                    self.syncNow()
+                }
             }
         }
     }
@@ -410,6 +530,249 @@ final class SyncManager: ObservableObject {
     private func stopPolling() {
         pollTask?.cancel()
         pollTask = nil
+    }
+
+    // MARK: - SSE stream
+
+    private static let streamLivenessTimeout: TimeInterval = 75
+    private static let reconnectBackoffs: [Duration] = [
+        .seconds(1), .seconds(2), .seconds(5), .seconds(10), .seconds(30)
+    ]
+
+    private func restartStream() {
+        guard enabled, isActive, configurationError() == nil else {
+            stopStream()
+            return
+        }
+        startStream()
+    }
+
+    private func startStream() {
+        stopStream()
+        guard enabled, isActive, configurationError() == nil else { return }
+        streamGeneration += 1
+        let generation = streamGeneration
+        streamTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runStreamLoop(generation: generation)
+        }
+    }
+
+    private func stopStream() {
+        streamGeneration += 1
+        streamWatchdogTask?.cancel()
+        streamWatchdogTask = nil
+        streamConnectionTask?.cancel()
+        streamConnectionTask = nil
+        streamTask?.cancel()
+        streamTask = nil
+        streamConnected = false
+    }
+
+    private func runStreamLoop(generation: Int) async {
+        var backoffIndex = 0
+        while !Task.isCancelled, generation == streamGeneration, enabled, isActive {
+            if let error = configurationError() {
+                status = .error(error.localizedDescription)
+                break
+            }
+            let outcome = await runStreamConnection(generation: generation)
+            if generation != streamGeneration || Task.isCancelled || !enabled || !isActive {
+                break
+            }
+            streamConnected = false
+            if outcome == .connected || outcome == .disconnected {
+                backoffIndex = 0
+            }
+            let delay = Self.reconnectBackoffs[min(backoffIndex, Self.reconnectBackoffs.count - 1)]
+            backoffIndex += 1
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                break
+            }
+        }
+        if generation == streamGeneration {
+            streamConnected = false
+        }
+    }
+
+    private func runStreamConnection(generation: Int) async -> StreamAttempt {
+        var authRetried = false
+        while !Task.isCancelled, generation == streamGeneration {
+            let token: String
+            do {
+                token = try await ensureToken(forceRefresh: false)
+            } catch {
+                status = .error(error.localizedDescription)
+                return .failed
+            }
+            let url: URL
+            do {
+                url = try docURL(token: token)
+            } catch {
+                status = .error(error.localizedDescription)
+                return .failed
+            }
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            request.timeoutInterval = 120
+            let outcome = await openStream(request: request, generation: generation)
+            if generation != streamGeneration || Task.isCancelled {
+                return outcome
+            }
+            switch outcome {
+            case .unauthorized:
+                streamConnected = false
+                if !authRetried {
+                    authRetried = true
+                    invalidateAuth(clearRefresh: false)
+                    continue
+                }
+                return .failed
+            case .connected, .disconnected, .failed:
+                return outcome
+            }
+        }
+        return .failed
+    }
+
+    private func openStream(request: URLRequest, generation: Int) async -> StreamAttempt {
+        streamLastActivity = Date()
+        let expiryDeadline = tokenExpiresAt?.addingTimeInterval(-60)
+        let connection = Task { @MainActor [weak self] in
+            guard let self else { return StreamAttempt.failed }
+            return await self.readStream(request: request)
+        }
+        streamConnectionTask = connection
+        let watchdog = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .milliseconds(500))
+                } catch {
+                    return
+                }
+                guard let self else { return }
+                let now = Date()
+                if now.timeIntervalSince(self.streamLastActivity) >= Self.streamLivenessTimeout {
+                    connection.cancel()
+                    return
+                }
+                if let expiryDeadline, now >= expiryDeadline {
+                    connection.cancel()
+                    return
+                }
+            }
+        }
+        streamWatchdogTask = watchdog
+        let outcome = await connection.value
+        watchdog.cancel()
+        if generation == streamGeneration {
+            streamConnectionTask = nil
+            streamWatchdogTask = nil
+        }
+        return outcome
+    }
+
+    private func readStream(request: URLRequest) async -> StreamAttempt {
+        do {
+            let (bytes, response) = try await URLSession.shared.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                return .failed
+            }
+            if http.statusCode == 401 {
+                return .unauthorized
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                status = .error(SyncError.http(http.statusCode, "").localizedDescription)
+                return .failed
+            }
+            streamConnected = true
+            streamLastActivity = Date()
+            var parser = SseParser()
+            for try await line in bytes.lines {
+                if Task.isCancelled {
+                    streamConnected = false
+                    return .disconnected
+                }
+                streamLastActivity = Date()
+                for event in parser.feed(line: line) {
+                    handleStreamEvent(event)
+                }
+            }
+            // EOF: leave the connected state immediately and let the loop reconnect with backoff.
+            if streamConnected {
+                streamConnected = false
+                return .disconnected
+            }
+            return .failed
+        } catch is CancellationError {
+            if streamConnected {
+                // Watchdog liveness/expiry abort or task cancellation after connect.
+                streamConnected = false
+                return .disconnected
+            }
+            return .failed
+        } catch {
+            if streamConnected {
+                streamConnected = false
+                return .disconnected
+            }
+            return .failed
+        }
+    }
+
+    private func handleStreamEvent(_ event: SseEvent) {
+        switch event.event {
+        case "put", "patch":
+            // Never apply payloads directly: coalesce into the GET/ETag reconcile cycle.
+            scheduleRemoteReconcile()
+        case "keep-alive":
+            // Liveness already updated on line receipt.
+            break
+        default:
+            break
+        }
+    }
+
+    private func scheduleRemoteReconcile() {
+        guard enabled, isActive else { return }
+        scheduleCoalescedSync()
+    }
+
+    // MARK: - Background flush
+
+    private func beginBackgroundFlush() {
+        endBackgroundTask()
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "LiquidTimer.SyncFlush") { [weak self] in
+            Task { @MainActor in
+                self?.endBackgroundTask()
+            }
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.flushAwait()
+            self.endBackgroundTask()
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTaskID != .invalid else { return }
+        let taskID = backgroundTaskID
+        backgroundTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(taskID)
+    }
+
+    private func flushAwait() async {
+        while let task = syncTask {
+            await task.value
+        }
+        guard enabled, configurationError() == nil, dirty else { return }
+        syncNow()
+        while let task = syncTask {
+            await task.value
+        }
     }
 
     // MARK: - Sync cycle
@@ -434,6 +797,9 @@ final class SyncManager: ObservableObject {
     }
 
     private func pullAndReconcile(retryDepth: Int) async throws {
+        // Snapshot local dirty state before the network fetch so a concurrent local save
+        // cannot be overwritten by a remote adopt or have its dirty flag cleared.
+        let dirtyAtFetchStart = dirtyAtMs
         let fetched = try await fetchRemote()
         guard let remote = fetched.envelope else {
             // Remote document is null -> push local state.
@@ -448,6 +814,13 @@ final class SyncManager: ObservableObject {
         if remote.updatedAt <= lastRemoteUpdatedAt {
             // Already seen this revision. Push any pending local changes.
             if dirty {
+                if !isOwnEcho {
+                    let merged = Self.mergeHistory(
+                        primary: store.state.history,
+                        secondary: remote.state.history
+                    )
+                    applyLocalHistoryMerge(merged)
+                }
                 try await pushOrRetry(
                     etag: fetched.etag ?? lastRemoteETag,
                     remoteUpdatedAt: remote.updatedAt,
@@ -460,7 +833,7 @@ final class SyncManager: ObservableObject {
         }
 
         if isOwnEcho {
-            // Newer echo of our own write (e.g. local bookmarks were lost); record, never apply.
+            // Newer echo of our own write (e.g. local bookmarks were lost); record, never apply/merge.
             lastRemoteUpdatedAt = remote.updatedAt
             lastRemoteETag = fetched.etag
             persistBookmarks()
@@ -484,11 +857,39 @@ final class SyncManager: ObservableObject {
             || (remoteChangedAt == dirtyAtMs && remoteDeviceId > localDeviceId)
 
         if !dirty || remoteWins {
-            adoptRemote(remote, etag: fetched.etag)
+            if dirty && dirtyAtMs != dirtyAtFetchStart {
+                // A local save raced the fetch, so the snapshot behind the remote-wins
+                // decision is stale. Re-run the reconcile with a fresh snapshot instead of
+                // blind local-wins (which would discard a newer remote tuple) or adopting
+                // over a newer local edit. Bounded so repeated races still converge.
+                guard retryDepth == 0 else {
+                    try await adoptRemoteWithHistory(
+                        remote,
+                        etag: fetched.etag,
+                        retryDepth: retryDepth,
+                        dirtyAtSnapshot: dirtyAtMs
+                    )
+                    return
+                }
+                try await pullAndReconcile(retryDepth: 1)
+                return
+            }
+            try await adoptRemoteWithHistory(
+                remote,
+                etag: fetched.etag,
+                retryDepth: retryDepth,
+                dirtyAtSnapshot: dirtyAtFetchStart
+            )
             return
         }
 
-        // Local state is dirty and wins on (changedAt, deviceId) -> conditional PUT.
+        // Local state is dirty and wins on (changedAt, deviceId): union remote history
+        // into local state, then conditional PUT with local changedAt/deviceId.
+        let mergedLocalHistory = Self.mergeHistory(
+            primary: store.state.history,
+            secondary: remote.state.history
+        )
+        applyLocalHistoryMerge(mergedLocalHistory)
         try await pushOrRetry(
             etag: fetched.etag,
             remoteUpdatedAt: remote.updatedAt,
@@ -496,9 +897,20 @@ final class SyncManager: ObservableObject {
         )
     }
 
-    private func pushOrRetry(etag: String?, remoteUpdatedAt: Int64, retryDepth: Int) async throws {
+    private func pushOrRetry(
+        etag: String?,
+        remoteUpdatedAt: Int64,
+        retryDepth: Int,
+        stateOverride: AppState? = nil,
+        changedAtOverride: Int64? = nil
+    ) async throws {
         do {
-            try await pushLocal(ifMatch: etag, remoteUpdatedAt: remoteUpdatedAt)
+            try await pushLocal(
+                ifMatch: etag,
+                remoteUpdatedAt: remoteUpdatedAt,
+                stateOverride: stateOverride,
+                changedAtOverride: changedAtOverride
+            )
         } catch SyncError.conflict {
             guard retryDepth == 0 else {
                 throw SyncError.conflict
@@ -508,16 +920,107 @@ final class SyncManager: ObservableObject {
         }
     }
 
-    private func adoptRemote(_ remote: SyncEnvelope, etag: String?) {
-        lastRemoteUpdatedAt = remote.updatedAt
+    /// Remote wins or local clean adopt: union history (remote primary), apply clean,
+    /// and push the merged state immediately when local had history extras.
+    private func adoptRemoteWithHistory(
+        _ remote: SyncEnvelope,
+        etag: String?,
+        retryDepth: Int,
+        dirtyAtSnapshot: Int64
+    ) async throws {
+        let remoteChangedAt = remote.changedAt ?? remote.updatedAt
+        let mergedHistory = Self.mergeHistory(
+            primary: remote.state.history,
+            secondary: store.state.history
+        )
+        var mergedState = remote.state
+        mergedState.history = mergedHistory
+        adoptRemoteState(
+            mergedState,
+            updatedAt: remote.updatedAt,
+            etag: etag,
+            dirtyAtSnapshot: dirtyAtSnapshot
+        )
+        if mergedHistory != remote.state.history {
+            try await pushOrRetry(
+                etag: etag ?? lastRemoteETag,
+                remoteUpdatedAt: remote.updatedAt,
+                retryDepth: retryDepth,
+                stateOverride: mergedState,
+                changedAtOverride: remoteChangedAt
+            )
+        }
+    }
+
+    private func adoptRemoteState(
+        _ state: AppState,
+        updatedAt: Int64,
+        etag: String?,
+        dirtyAtSnapshot: Int64
+    ) {
+        lastRemoteUpdatedAt = updatedAt
         lastRemoteETag = etag
         persistBookmarks()
-        dirty = false
-        dirtyAtMs = 0
-        persistDirtyState()
+        if dirtyAtMs == dirtyAtSnapshot {
+            dirty = false
+            dirtyAtMs = 0
+            persistDirtyState()
+        } else {
+            // Newer local save raced the adopt: preserve dirty and re-run reconcile.
+            pendingResync = true
+        }
         debounceTask?.cancel()
-        store.applyRemote(state: remote.state)
+        store.applyRemote(state: state)
         status = .synced
+    }
+
+    /// Suppressed apply of a local-wins history union: does not mark dirty or touch dirtyAtMs.
+    private func applyLocalHistoryMerge(_ merged: [HistoryEntry]) {
+        guard merged != store.state.history else { return }
+        var mergedState = store.state
+        mergedState.history = merged
+        store.applyRemote(state: mergedState)
+    }
+
+    /// Deterministic entry-id union matching the desktop C# algorithm:
+    /// primary copy wins on duplicate ids, sort ascending by periodEnd (ms) then id,
+    /// keep the newest `limit` entries.
+    nonisolated static func mergeHistory(
+        primary: [HistoryEntry],
+        secondary: [HistoryEntry],
+        limit: Int = 1000
+    ) -> [HistoryEntry] {
+        var seen = Set<String>()
+        var merged: [HistoryEntry] = []
+        merged.reserveCapacity(primary.count + secondary.count)
+        for entry in primary {
+            let key = entry.id.uuidString.lowercased()
+            if seen.insert(key).inserted {
+                merged.append(entry)
+            }
+        }
+        for entry in secondary {
+            let key = entry.id.uuidString.lowercased()
+            if seen.insert(key).inserted {
+                merged.append(entry)
+            }
+        }
+        merged.sort { lhs, rhs in
+            let lhsMs = Self.epochMs(lhs.periodEnd)
+            let rhsMs = Self.epochMs(rhs.periodEnd)
+            if lhsMs != rhsMs {
+                return lhsMs < rhsMs
+            }
+            return lhs.id.uuidString.lowercased() < rhs.id.uuidString.lowercased()
+        }
+        if merged.count > limit {
+            merged.removeFirst(merged.count - limit)
+        }
+        return merged
+    }
+
+    nonisolated static func epochMs(_ date: Date) -> Int64 {
+        Int64((date.timeIntervalSince1970 * 1000).rounded(.down))
     }
 
     // MARK: - Doc URL + HTTP
@@ -564,19 +1067,24 @@ final class SyncManager: ObservableObject {
         }
     }
 
-    private func pushLocal(ifMatch etag: String?, remoteUpdatedAt: Int64?) async throws {
+    private func pushLocal(
+        ifMatch etag: String?,
+        remoteUpdatedAt: Int64?,
+        stateOverride: AppState? = nil,
+        changedAtOverride: Int64? = nil
+    ) async throws {
         let capturedDirtyAt = dirtyAtMs
-        let sentChangedAt = dirty ? capturedDirtyAt : 0
+        let sentChangedAt = changedAtOverride ?? (dirty ? capturedDirtyAt : 0)
         let sentUpdatedAt = max(
             Self.nowMs(),
-            max(capturedDirtyAt, max(lastRemoteUpdatedAt + 1, (remoteUpdatedAt ?? 0) + 1))
+            max(max(capturedDirtyAt, sentChangedAt), max(lastRemoteUpdatedAt + 1, (remoteUpdatedAt ?? 0) + 1))
         )
         let envelope = SyncEnvelope(
             schema: 1,
             updatedAt: sentUpdatedAt,
             changedAt: sentChangedAt,
             deviceId: deviceId,
-            state: store.state
+            state: stateOverride ?? store.state
         )
         let body: Data
         do {
@@ -677,6 +1185,27 @@ final class SyncManager: ObservableObject {
            Date() < expiry.addingTimeInterval(-60) {
             return token
         }
+        if let inFlight = authTask {
+            return try await inFlight.value
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else {
+                throw SyncError.configuration("Sync manager unavailable")
+            }
+            return try await self.fetchFreshToken()
+        }
+        authTask = task
+        do {
+            let token = try await task.value
+            authTask = nil
+            return token
+        } catch {
+            authTask = nil
+            throw error
+        }
+    }
+
+    private func fetchFreshToken() async throws -> String {
         if let refresh = refreshToken, !refresh.isEmpty {
             do {
                 return try await refreshAuthToken(refresh)

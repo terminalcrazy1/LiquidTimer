@@ -71,6 +71,8 @@ struct ContentView: View {
             if newPhase == .active {
                 store.handleForeground()
                 sync.handleForeground()
+            } else if newPhase == .inactive {
+                sync.handleInactive()
             } else if newPhase == .background {
                 store.handleBackground()
                 sync.handleBackground()
