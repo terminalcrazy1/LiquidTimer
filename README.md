@@ -5,15 +5,16 @@ A SwiftUI timer app for iOS 26, built with native Liquid Glass. Timers are drive
 ## Features
 
 - **Standalone timers** — count up or count down. A standalone up timer shows elapsed time; a countdown shows remaining time and counts past zero instead of clamping.
-- **Linked pairs** — two timers that share one `pairID`. Each member keeps its own name, target, and reset schedule, but enable/disable, manual reset, scheduled reset, and manual adjust change both members together.
+- **Linked groups** — two or more timers that share one `pairID` (the group ID). Each member keeps its own name, direction (count-up or countdown), target, and reset schedule. Enable/disable, manual reset, scheduled reset, and manual adjust change every member together, and groups can mix directions. The card badge shows the group's member count.
 - **Global Start / Stop** — runs or pauses every enabled timer together. Disabled timers are left alone.
 - **Per-timer controls** — enable toggle, Reset, Adjust, and Edit on each card. Edit opens the timer editor.
-- **Adjust** — add or subtract time from the value shown on the card: remaining for countdowns, elapsed for count-up timers. The sheet previews the result and applies it without resetting, so `cycleStart` and history stay untouched. Linked pair members adjust together. Bringing a countdown back under its target re-arms the alarm.
+- **Timer editor** — add a standalone timer or a linked group, or edit an existing one. A linked group starts with two members; each member has its own name, direction, target, and reset rule. You can add members freely and remove one only while more than two exist. Editing a group loads all its members, and delete asks for confirmation before removing a standalone timer or the whole group.
+- **Adjust** — add or subtract time from the value shown on the card: remaining for countdowns, elapsed for count-up timers. The sheet previews the result and applies it without resetting, so `cycleStart` and history stay untouched. Linked group members adjust together. Bringing a countdown back under its target re-arms the alarm.
 - **Alarms** — when a countdown reaches zero, an in-app overlay appears with a looping bundled alarm sound and haptic feedback. The alarm fires once per cycle. Enabled countdowns also schedule a local notification for their deadline so you are alerted while the app is in the background.
 - **Resets** — manual, or scheduled as daily, weekly, monthly, or custom interval. Each reset writes a history entry with the date range, reset type, final elapsed, and final remaining. Missed scheduled resets are caught up on the next tick, foreground, or launch.
 - **History** — newest-first list of reset entries, capped at 1000. Clearable from the toolbar.
 - **Settings** — notification permission status with request/refresh actions, alarm sound toggle, and app info.
-- **Seeded data** — on first launch the app seeds a linked pair: Screen Time (20h) and Violent / FPS (5h).
+- **Seeded data** — on first launch the app seeds a linked group with two countdowns: Screen Time (20h) and Violent / FPS (5h).
 
 ## Requirements
 
