@@ -24,6 +24,8 @@ public static class JsonCodec
         options.Converters.Add(new TimerKindJsonConverter());
         options.Converters.Add(new ResetTypeJsonConverter());
         options.Converters.Add(new ResetRuleJsonConverter());
+        options.Converters.Add(new FlexibleListConverter<TimerUnit>());
+        options.Converters.Add(new FlexibleListConverter<HistoryEntry>());
         return options;
     }
 
@@ -144,15 +146,22 @@ public sealed class ResetTypeJsonConverter : JsonConverter<ResetType>
 
 /// <summary>
 /// Swift Codable single-key enum shape:
-/// {"none":{}}, {"daily":{"hour":h,"minute":m}},
+/// {"none":true}, {"daily":{"hour":h,"minute":m}},
 /// {"weekly":{"weekday":w,"hour":h,"minute":m}},
 /// {"monthly":{"day":d,"hour":h,"minute":m}},
 /// {"custom":{"intervalSeconds":n,"anchor":"...Z"}}.
+/// Legacy/empty {"none":{}}, empty root {}, and null all decode to None.
 /// </summary>
 public sealed class ResetRuleJsonConverter : JsonConverter<ResetRule>
 {
+    public override bool HandleNull => true;
+
     public override ResetRule Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
     {
+        if (reader.TokenType == JsonTokenType.Null)
+        {
+            return ResetRule.None();
+        }
         using var doc = JsonDocument.ParseValue(ref reader);
         var root = doc.RootElement;
         if (root.ValueKind != JsonValueKind.Object)
@@ -162,7 +171,7 @@ public sealed class ResetRuleJsonConverter : JsonConverter<ResetRule>
         using var enumerator = root.EnumerateObject();
         if (!enumerator.MoveNext())
         {
-            throw new JsonException("ResetRule object was empty.");
+            return ResetRule.None();
         }
         var prop = enumerator.Current;
         var name = prop.Name;
@@ -196,13 +205,17 @@ public sealed class ResetRuleJsonConverter : JsonConverter<ResetRule>
 
     public override void Write(Utf8JsonWriter writer, ResetRule value, JsonSerializerOptions options)
     {
+        if (value is null)
+        {
+            writer.WriteNullValue();
+            return;
+        }
         writer.WriteStartObject();
         switch (value.Kind)
         {
             case ResetRuleKind.None:
                 writer.WritePropertyName("none");
-                writer.WriteStartObject();
-                writer.WriteEndObject();
+                writer.WriteBooleanValue(true);
                 break;
             case ResetRuleKind.Daily:
                 writer.WritePropertyName("daily");
@@ -263,5 +276,80 @@ public sealed class ResetRuleJsonConverter : JsonConverter<ResetRule>
             throw new JsonException($"Missing {name}.");
         }
         return Iso8601SecondsConverter.ParseWire(prop.GetString() ?? throw new JsonException($"Invalid {name}."));
+    }
+}
+
+/// <summary>
+/// Firebase-safe list decoding: accepts a JSON array, a numeric-key object
+/// (Firebase list-as-object, sorted ascending by integer key), or null/empty
+/// object -> empty list. Writes a normal JSON array.
+/// </summary>
+public sealed class FlexibleListConverter<T> : JsonConverter<List<T>>
+{
+    public override bool HandleNull => true;
+
+    public override List<T> Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Null)
+        {
+            return [];
+        }
+        if (reader.TokenType == JsonTokenType.StartArray)
+        {
+            var list = new List<T>();
+            while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+            {
+                var item = JsonSerializer.Deserialize<T>(ref reader, options);
+                if (item is not null)
+                {
+                    list.Add(item);
+                }
+            }
+            if (reader.TokenType != JsonTokenType.EndArray)
+            {
+                throw new JsonException("Unexpected end of array.");
+            }
+            return list;
+        }
+        if (reader.TokenType == JsonTokenType.StartObject)
+        {
+            var entries = new List<(int Key, JsonElement Value)>();
+            using var doc = JsonDocument.ParseValue(ref reader);
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                if (!int.TryParse(prop.Name, NumberStyles.Integer, CultureInfo.InvariantCulture, out var key))
+                {
+                    throw new JsonException($"Expected numeric list key, got: {prop.Name}");
+                }
+                entries.Add((key, prop.Value.Clone()));
+            }
+            entries.Sort((a, b) => a.Key.CompareTo(b.Key));
+            var list = new List<T>(entries.Count);
+            foreach (var entry in entries)
+            {
+                var item = entry.Value.Deserialize<T>(options);
+                if (item is not null)
+                {
+                    list.Add(item);
+                }
+            }
+            return list;
+        }
+        throw new JsonException("Expected array or object for list.");
+    }
+
+    public override void Write(Utf8JsonWriter writer, List<T> value, JsonSerializerOptions options)
+    {
+        if (value is null)
+        {
+            writer.WriteNullValue();
+            return;
+        }
+        writer.WriteStartArray();
+        foreach (var item in value)
+        {
+            JsonSerializer.Serialize(writer, item, options);
+        }
+        writer.WriteEndArray();
     }
 }

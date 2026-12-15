@@ -41,7 +41,7 @@ public class JsonParityTests
 
         var json = JsonCodec.SerializeState(state);
         const string expected =
-            "{\"units\":[{\"id\":\"11111111-1111-1111-1111-111111111111\",\"name\":\"Screen Time\",\"kind\":\"linkedDown\",\"targetSeconds\":72000,\"accumulatedSeconds\":0,\"cycleStart\":\"2026-12-14T09:30:00Z\",\"resetRule\":{\"none\":{}},\"alarmFired\":false,\"isEnabled\":false,\"pairID\":\"22222222-2222-2222-2222-222222222222\"}],\"history\":[],\"isRunning\":false,\"soundEnabled\":true,\"hasSeeded\":true}";
+            "{\"units\":[{\"id\":\"11111111-1111-1111-1111-111111111111\",\"name\":\"Screen Time\",\"kind\":\"linkedDown\",\"targetSeconds\":72000,\"accumulatedSeconds\":0,\"cycleStart\":\"2026-12-14T09:30:00Z\",\"resetRule\":{\"none\":true},\"alarmFired\":false,\"isEnabled\":false,\"pairID\":\"22222222-2222-2222-2222-222222222222\"}],\"history\":[],\"isRunning\":false,\"soundEnabled\":true,\"hasSeeded\":true}";
 
         Assert.Equal(expected, json);
     }
@@ -148,7 +148,7 @@ public class JsonParityTests
     }
 
     [Theory]
-    [InlineData("{\"none\":{}}")]
+    [InlineData("{\"none\":true}")]
     [InlineData("{\"daily\":{\"hour\":7,\"minute\":45}}")]
     [InlineData("{\"weekly\":{\"weekday\":3,\"hour\":1,\"minute\":2}}")]
     [InlineData("{\"monthly\":{\"day\":31,\"hour\":23,\"minute\":59}}")]
@@ -231,5 +231,89 @@ public class JsonParityTests
         Assert.Contains("\n", pretty);
         var back = JsonCodec.DeserializeState(pretty);
         Assert.Equal(2, back.Units.Count);
+    }
+
+    [Theory]
+    [InlineData("{\"none\":{}}")]
+    [InlineData("{}")]
+    [InlineData("{\"none\":null}")]
+    [InlineData("{\"none\":{\"stale\":1}}")]
+    [InlineData("null")]
+    public void ResetRule_LegacyNoneBodyAndEmptyRoot_DecodeToNone(string wire)
+    {
+        var rule = JsonSerializer.Deserialize<ResetRule>(wire, JsonCodec.Compact);
+        Assert.NotNull(rule);
+        Assert.Equal(ResetRuleKind.None, rule.Kind);
+        Assert.Equal("{\"none\":true}", JsonSerializer.Serialize(rule, JsonCodec.Compact));
+    }
+
+    [Fact]
+    public void Unit_MissingOrEmptyResetRule_DecodesToNone()
+    {
+        const string missingResetRule =
+            "{\"id\":\"11111111-1111-1111-1111-111111111111\",\"name\":\"No Rule\",\"kind\":\"standaloneUp\",\"targetSeconds\":10,\"accumulatedSeconds\":0,\"cycleStart\":\"2026-12-14T09:30:00Z\",\"alarmFired\":false,\"isEnabled\":false}";
+        var unit = JsonSerializer.Deserialize<TimerUnit>(missingResetRule, JsonCodec.Compact);
+        Assert.NotNull(unit);
+        Assert.Equal(ResetRuleKind.None, unit.ResetRule.Kind);
+
+        const string emptyResetRule =
+            "{\"id\":\"11111111-1111-1111-1111-111111111111\",\"name\":\"Empty Rule\",\"kind\":\"standaloneUp\",\"targetSeconds\":10,\"accumulatedSeconds\":0,\"cycleStart\":\"2026-12-14T09:30:00Z\",\"resetRule\":{},\"alarmFired\":false,\"isEnabled\":false}";
+        var emptyUnit = JsonSerializer.Deserialize<TimerUnit>(emptyResetRule, JsonCodec.Compact);
+        Assert.NotNull(emptyUnit);
+        Assert.Equal(ResetRuleKind.None, emptyUnit.ResetRule.Kind);
+
+        const string nullResetRule =
+            "{\"id\":\"11111111-1111-1111-1111-111111111111\",\"name\":\"Null Rule\",\"kind\":\"standaloneUp\",\"targetSeconds\":10,\"accumulatedSeconds\":0,\"cycleStart\":\"2026-12-14T09:30:00Z\",\"resetRule\":null,\"alarmFired\":false,\"isEnabled\":false}";
+        var nullUnit = JsonSerializer.Deserialize<TimerUnit>(nullResetRule, JsonCodec.Compact);
+        Assert.NotNull(nullUnit);
+        Assert.NotNull(nullUnit.ResetRule);
+        Assert.Equal(ResetRuleKind.None, nullUnit.ResetRule.Kind);
+    }
+
+    [Fact]
+    public void AppState_MissingUnitsAndHistory_DecodeEmpty()
+    {
+        const string json = "{\"isRunning\":false,\"soundEnabled\":true,\"hasSeeded\":true}";
+        var state = JsonCodec.DeserializeState(json);
+        Assert.Empty(state.Units);
+        Assert.Empty(state.History);
+        Assert.True(state.SoundEnabled);
+        Assert.True(state.HasSeeded);
+    }
+
+    [Fact]
+    public void AppState_NullAndEmptyObjectLists_DecodeEmpty()
+    {
+        const string json =
+            "{\"units\":{},\"history\":{},\"isRunning\":false,\"soundEnabled\":true,\"hasSeeded\":true}";
+        var state = JsonCodec.DeserializeState(json);
+        Assert.Empty(state.Units);
+        Assert.Empty(state.History);
+
+        const string nullsJson =
+            "{\"units\":null,\"history\":null,\"isRunning\":false,\"soundEnabled\":true,\"hasSeeded\":true}";
+        var nullsState = JsonCodec.DeserializeState(nullsJson);
+        Assert.Empty(nullsState.Units);
+        Assert.Empty(nullsState.History);
+    }
+
+    [Fact]
+    public void AppState_NumericKeyObjectLists_DecodeSortedAndSerializeAsArrays()
+    {
+        const string json =
+            "{\"units\":{\"1\":{\"id\":\"22222222-2222-2222-2222-222222222222\",\"name\":\"Second\",\"kind\":\"standaloneUp\",\"targetSeconds\":2,\"accumulatedSeconds\":0,\"cycleStart\":\"2026-12-14T09:30:00Z\",\"alarmFired\":false,\"isEnabled\":false},\"0\":{\"id\":\"11111111-1111-1111-1111-111111111111\",\"name\":\"First\",\"kind\":\"standaloneUp\",\"targetSeconds\":1,\"accumulatedSeconds\":0,\"cycleStart\":\"2026-12-14T09:30:00Z\",\"alarmFired\":false,\"isEnabled\":true}},\"history\":{\"0\":{\"id\":\"33333333-3333-3333-3333-333333333333\",\"unitID\":\"11111111-1111-1111-1111-111111111111\",\"unitName\":\"First\",\"resetType\":\"manual\",\"periodStart\":\"2026-12-14T09:30:00Z\",\"periodEnd\":\"2026-12-14T09:31:00Z\",\"finalElapsed\":12.5,\"finalRemaining\":-2.5}},\"isRunning\":false,\"soundEnabled\":true,\"hasSeeded\":true}";
+        var state = JsonCodec.DeserializeState(json);
+        Assert.Equal(2, state.Units.Count);
+        Assert.Equal("First", state.Units[0].Name);
+        Assert.Equal("Second", state.Units[1].Name);
+        Assert.Equal(ResetRuleKind.None, state.Units[0].ResetRule.Kind);
+        Assert.Single(state.History);
+        Assert.Equal(HistId, state.History[0].Id);
+
+        var serialized = JsonCodec.SerializeState(state);
+        Assert.Contains("\"units\":[{\"id\":\"11111111-1111-1111-1111-111111111111\"", serialized);
+        Assert.Contains("\"history\":[{\"id\":\"33333333-3333-3333-3333-333333333333\"", serialized);
+        Assert.DoesNotContain("\"units\":{", serialized);
+        Assert.DoesNotContain("\"history\":{", serialized);
     }
 }

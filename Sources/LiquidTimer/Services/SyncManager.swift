@@ -25,7 +25,7 @@ enum SyncError: Error, Equatable, LocalizedError {
     case invalidResponse
     case http(Int, String)
     case encoding
-    case decoding
+    case decoding(String)
     case conflict
     case unsupportedSchema(Int)
 
@@ -39,8 +39,8 @@ enum SyncError: Error, Equatable, LocalizedError {
             return message.isEmpty ? "HTTP \(status)" : "HTTP \(status): \(message)"
         case .encoding:
             return "Could not encode sync data"
-        case .decoding:
-            return "Could not decode sync data"
+        case .decoding(let detail):
+            return detail.isEmpty ? "Could not decode sync data" : "Could not decode sync data: \(detail)"
         case .conflict:
             return "Sync conflict"
         case .unsupportedSchema(let version):
@@ -1063,7 +1063,7 @@ final class SyncManager: ObservableObject {
             let envelope = try Self.makeDecoder().decode(SyncEnvelope.self, from: data)
             return (envelope, etag)
         } catch {
-            throw SyncError.decoding
+            throw SyncError.decoding(Self.describeDecodingError(error))
         }
     }
 
@@ -1147,6 +1147,31 @@ final class SyncManager: ObservableObject {
             return try await operation(refreshed)
         }
         return first
+    }
+
+    private static func describeDecodingError(_ error: any Error) -> String {
+        guard let decodingError = error as? DecodingError else {
+            return error.localizedDescription
+        }
+        func path(_ codingPath: [any CodingKey], adding key: (any CodingKey)? = nil) -> String {
+            var keys = codingPath.map { $0.stringValue }
+            if let key {
+                keys.append(key.stringValue)
+            }
+            return keys.isEmpty ? "root" : keys.joined(separator: ".")
+        }
+        switch decodingError {
+        case .keyNotFound(let key, let context):
+            return "missing \(path(context.codingPath, adding: key))"
+        case .typeMismatch(let type, let context):
+            return "type mismatch at \(path(context.codingPath)) for \(type)"
+        case .valueNotFound(let type, let context):
+            return "missing value at \(path(context.codingPath)) for \(type)"
+        case .dataCorrupted(let context):
+            return "invalid data at \(path(context.codingPath)): \(context.debugDescription)"
+        @unknown default:
+            return String(describing: decodingError)
+        }
     }
 
     private nonisolated static func errorMessage(from data: Data) -> String {
@@ -1235,7 +1260,7 @@ final class SyncManager: ObservableObject {
         do {
             decoded = try JSONDecoder().decode(SignUpResponse.self, from: data)
         } catch {
-            throw SyncError.decoding
+            throw SyncError.decoding(Self.describeDecodingError(error))
         }
         storeAuth(idToken: decoded.idToken, refreshToken: decoded.refreshToken, expiresIn: decoded.expiresIn.value)
         return decoded.idToken
@@ -1262,7 +1287,7 @@ final class SyncManager: ObservableObject {
         do {
             decoded = try JSONDecoder().decode(RefreshResponse.self, from: data)
         } catch {
-            throw SyncError.decoding
+            throw SyncError.decoding(Self.describeDecodingError(error))
         }
         storeAuth(idToken: decoded.idToken, refreshToken: decoded.refreshToken, expiresIn: decoded.expiresIn.value)
         return decoded.idToken

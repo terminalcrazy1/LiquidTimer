@@ -77,7 +77,16 @@ The document body is an envelope:
 - `deviceId` is the app's own UUID, generated once per install. It lets the app recognize its own writes.
 - `state` is the whole `AppState`, identical in shape on both apps.
 
-JSON matches Swift's `Codable` layout. Dates are ISO 8601 UTC with second precision, like `2026-12-14T09:30:00Z`. UUIDs are uppercase strings. `ResetRule` is a single-key object: `{"none":{}}`, `{"daily":{"hour":h,"minute":m}}`, `{"weekly":{"weekday":w,"hour":h,"minute":m}}`, `{"monthly":{"day":d,"hour":h,"minute":m}}`, or `{"custom":{"intervalSeconds":n,"anchor":"...Z"}}`. Timer `kind` values are `standaloneUp`, `standaloneDown`, `linkedUp`, and `linkedDown`.
+JSON matches Swift's `Codable` layout. Dates are ISO 8601 UTC with second precision, like `2026-12-14T09:30:00Z`. UUIDs are uppercase strings. `ResetRule` is a single-key object: `{"none":true}`, `{"daily":{"hour":h,"minute":m}}`, `{"weekly":{"weekday":w,"hour":h,"minute":m}}`, `{"monthly":{"day":d,"hour":h,"minute":m}}`, or `{"custom":{"intervalSeconds":n,"anchor":"...Z"}}`. Timer `kind` values are `standaloneUp`, `standaloneDown`, `linkedUp`, and `linkedDown`.
+
+An unset reset rule is encoded as `{"none":true}`, not `{"none":{}}`. Firebase Realtime Database drops empty objects, and a dropped `resetRule` used to break decoding on iOS.
+
+Both apps decode the document defensively, because Firebase can drop empty or missing nodes and turn arrays into objects with numeric keys:
+
+- A `resetRule` that is missing, empty, or written as legacy `{"none":{}}` or `{"none":null}` decodes as `none`. So does a missing or empty `resetRule` inside a timer unit.
+- `units` and `history` that are missing, `null`, empty, or numeric-key objects decode as lists. Object entries are ordered by ascending numeric key. Both apps write them back as JSON arrays.
+- Missing optional timer fields fall back to defaults: `accumulatedSeconds` `0`, `alarmFired` and `isEnabled` `false`, `resetRule` `none`, and `pairID` and `startedAt` `nil`.
+- Missing `AppState` fields fall back to defaults: `units` and `history` empty, `isRunning` `false`, `soundEnabled` `true`, `hasSeeded` `false`.
 
 ## Transport
 
@@ -123,7 +132,7 @@ History entries have lowercase UUID `id` values, so merging is deterministic acr
 
 ### Status
 
-The apps report one of: Disabled, Idle, Syncing…, Synced, or Error with a message. Errors include invalid configuration, HTTP failures, an unknown schema, and a conflict that survives the retry. A failed sync does not clear the dirty flag, so the next cycle tries again.
+The apps report one of: Disabled, Idle, Syncing…, Synced, or Error with a message. Errors include invalid configuration, HTTP failures, an unknown schema, a conflict that survives the retry, and decode failures. On iOS a decode failure reports the coding path where decoding failed, such as a missing key or a type mismatch, after `Could not decode sync data:`. A failed sync does not clear the dirty flag, so the next cycle tries again.
 
 ## Config storage
 

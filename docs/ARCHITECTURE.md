@@ -40,8 +40,9 @@ Desktop files:
 
 - `TimerKind` is `standaloneUp`, `standaloneDown`, `linkedUp`, or `linkedDown` (`Models.swift:3-68`). `isCountdown` is true for `standaloneDown` and `linkedDown`; `isLinked` is true for `linkedUp` and `linkedDown`. A legacy persisted `linkedPair` decodes as `linkedDown` (`Models.swift:9-23`), and `normalized(linked:)` preserves direction while switching families (`Models.swift:53-59`).
 - `TimerMemberSpec` carries a member's name, kind, target, and reset rule for creating or adding linked group members (`Models.swift:70-75`).
-- `ResetRule` is a Codable enum: `.none`, `.daily(hour:minute:)`, `.weekly(weekday:hour:minute:)`, `.monthly(day:hour:minute:)`, `.custom(intervalSeconds:anchor:)` (`Models.swift:89-188`).
-- `TimerUnit` holds identity, name, kind, `targetSeconds`, `accumulatedSeconds`, optional `startedAt`, `cycleStart`, `resetRule`, `alarmFired`, `isEnabled`, and optional `pairID` (the linked group ID) (`Models.swift:190-202`).
+- `ResetRule` is a Codable enum: `.none`, `.daily(hour:minute:)`, `.weekly(weekday:hour:minute:)`, `.monthly(day:hour:minute:)`, `.custom(intervalSeconds:anchor:)`. On the wire `.none` is `{"none":true}`, because Firebase Realtime Database drops empty objects such as the old `{"none":{}}`. Decoding also maps `{"none":{}}`, `{"none":null}`, and an empty `resetRule` object to `.none` (`Models.swift:89-169`).
+- `TimerUnit` holds identity, name, kind, `targetSeconds`, `accumulatedSeconds`, optional `startedAt`, `cycleStart`, `resetRule`, `alarmFired`, `isEnabled`, and optional `pairID` (the linked group ID) (`Models.swift:190-202`). Its custom decoder defaults missing `accumulatedSeconds`, `resetRule`, `alarmFired`, `isEnabled`, `pairID`, and `startedAt` (`Models.swift:309-322`).
+- `AppState` decodes `units` and `history` through `FlexibleArray`, which accepts a JSON array, a numeric-key object (Firebase list encoding, sorted by numeric key), or null/empty (`Models.swift:341-376`, `Models.swift:416-423`).
 - `HistoryEntry` stores `unitID`, `unitName`, `resetType` (`.manual` or `.scheduled`), `periodStart`, `periodEnd`, `finalElapsed`, and `finalRemaining` (`Models.swift:204-213`, `Models.swift:77-87`).
 - `AppState` holds `units`, `history`, `isRunning`, `soundEnabled` (default true), and `hasSeeded` (`Models.swift:215-221`).
 - `TimeFormat` formats `H:MM:SS` clocks and durations; negative clocks get a leading minus (`Models.swift:223-257`).
@@ -171,6 +172,7 @@ Both clients sync a whole `AppState` snapshot through Firebase Realtime Database
 ### Wire format and config
 
 - The synced envelope has `schema`, `updatedAt`, `changedAt`, `deviceId`, and `state` fields (`SyncManager.swift`, `Models.cs:321-338`). `updatedAt` is a strictly increasing revision timestamp: now, or the last seen revision plus 1. `changedAt` is the Unix millisecond time of the local change (the local dirty timestamp), or 0 for a clean initial push with no local change. Envelopes missing `changedAt` (legacy) fall back to `updatedAt`.
+- Both clients write `ResetRule` `.none` as `{"none":true}` and decode legacy `{"none":{}}`, empty or missing reset rules, and missing/null/numeric-key-object lists to defaults (`Models.swift:105-149`, `Models.swift:341-376`, `JsonCodec.cs:155-198`, `JsonCodec.cs:276-328`). The desktop registers `FlexibleListConverter` for `List<TimerUnit>` and `List<HistoryEntry>` (`JsonCodec.cs:26-28`). iOS surfaces decode failures as `SyncError.decoding` with the coding path detail from `describeDecodingError`, for sync fetches and auth responses (`SyncManager.swift:42-43`, `SyncManager.swift:1062-1067`, `SyncManager.swift:1152-1172`, `SyncManager.swift:1256-1261`, `SyncManager.swift:1283-1288`).
 - iOS stores API key, database URL, sync code, and the dirty state in `UserDefaults` (`SyncManager.swift`). Desktop stores its config in `%LOCALAPPDATA%\LiquidTimer\sync.json` (`StateStorage.cs:76-95`, `StateStorage.cs:210-213`). Config and refresh tokens stay local and are never part of the synced envelope. Dirty state persists across restarts: iOS `UserDefaults` keys `dirty` (Bool) and `dirtyAtMs` (Int64), desktop `sync.json` fields `dirty` and `dirtyAtMs` (`StateStorage.cs:86-87`). It is restored on init and cleared when a push commits against an unchanged dirty snapshot or when remote state is adopted (`SyncManager.swift`, `SyncService.cs`).
 - Sync codes are 12 characters from `abcdefghjkmnpqrstuvwxyz23456789` (`SyncManager.swift`). The database URL must use HTTPS, and the code format is validated (`SyncManager.swift`). Desktop config parsing and generation live in `StateStorage.cs:76-170`.
 - Auth is Firebase Anonymous Auth: signUp and refresh-token endpoints (`SyncManager.swift`, `SyncService.cs`). A 401 response refreshes the token and retries once (`SyncManager.swift`, `SyncService.cs`).
@@ -215,7 +217,7 @@ Both clients sync a whole `AppState` snapshot through Firebase Realtime Database
 ### Ticker, storage, and alarms
 
 - A 250 ms `DispatcherTimer` (`MainWindow.cs:130-132`) refreshes card views every tick and calls `Store.Tick` on every fourth tick (about once per second).
-- State persists at `%LOCALAPPDATA%\LiquidTimer\state.json` (`StateStorage.cs:29-35`) with atomic writes (`StateStorage.cs:54-72`). Sync config is at `%LOCALAPPDATA%\LiquidTimer\sync.json` (`StateStorage.cs:76-170`, `StateStorage.cs:210`). `JsonCodec.cs` matches the iOS JSON shape; `JsonParityTests` guards it.
+- State persists at `%LOCALAPPDATA%\LiquidTimer\state.json` (`StateStorage.cs:29-35`) with atomic writes (`StateStorage.cs:54-72`). Sync config is at `%LOCALAPPDATA%\LiquidTimer\sync.json` (`StateStorage.cs:76-170`, `StateStorage.cs:210`). `JsonCodec.cs` matches the iOS JSON shape, including the flexible list and reset-rule converters; `JsonParityTests` guards it.
 - `MainWindow` shows the alarm overlay and drives `AlarmPlayer` (`MainWindow.cs:225-259`). `AlarmPlayer` loops `alarm.wav` through winmm `PlaySound` and stops it (`Services/AlarmPlayer.cs:31-41`). The WPF csproj links the iOS resource as content (`desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj:4-6`, `desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj:20-24`).
 - Desktop sync details are in [Sync architecture](#sync-architecture) and `SyncService.cs`. `Models.cs:321-338` defines `SyncEnvelope`; `NextUpdatedAt` is defined in `SyncService.cs`, and `SyncService.cs` exposes the sync lock.
 
@@ -229,7 +231,7 @@ Both clients sync a whole `AppState` snapshot through Firebase Realtime Database
 
 ### Tests and CI
 
-- `desktop/LiquidTimer.Core.Tests` contains `TimerStoreTests`, `JsonParityTests`, `SyncServiceTests`, `SseParserTests`, `HistoryMergeTests`, and `SyncUpgradeTests`. All 98 tests pass in Release.
+- `desktop/LiquidTimer.Core.Tests` contains `TimerStoreTests`, `JsonParityTests`, `SyncServiceTests`, `SseParserTests`, `HistoryMergeTests`, and `SyncUpgradeTests`. The suite passes in Release.
 - `.github/workflows/desktop-build.yml` runs on `windows-latest`, sets up .NET `10.0.x`, tests the Core project, builds the WPF app in Release, and publishes self-contained win-x64. It locates Inno Setup (`ISCC.exe`) from a preinstalled path or installs it with Chocolatey, builds the installer, zips the publish folder, and uploads the `LiquidTimer-Installer` and `LiquidTimer-Portable-win-x64` artifacts (30-day retention).
 
 ## Concurrency
@@ -246,7 +248,7 @@ The iOS code targets Swift 6 with complete strict concurrency checking.
 What is confirmed:
 
 - Static review of all iOS source, model, view, resource, `project.yml`, and `ios-build.yml` files, plus the desktop source and sync implementations.
-- Desktop Core tests pass in Release: 98 tests across `TimerStoreTests`, `JsonParityTests`, `SyncServiceTests`, `SseParserTests`, `HistoryMergeTests`, and `SyncUpgradeTests`. The WPF Release build completes with no errors or warnings, and the desktop exe launch was verified locally on Windows 11.
+- Desktop Core tests pass in Release across `TimerStoreTests`, `JsonParityTests`, `SyncServiceTests`, `SseParserTests`, `HistoryMergeTests`, and `SyncUpgradeTests`. The WPF Release build completes with no errors or warnings, and the desktop exe launch was verified locally on Windows 11.
 - The self-contained publish, ISCC build, silent install, launch, and silent uninstall were verified locally on Windows 11. Uninstall kept `%LOCALAPPDATA%\LiquidTimer\state.json`.
 - `.github/workflows/desktop-build.yml` is configured for `windows-latest` with .NET `10.0.x` to test Core, Release-build the WPF app, publish, build the installer, and upload artifacts.
 - Asset checks: icon PNG dimensions/color type from file bytes; `alarm.wav` has a RIFF WAVE header.
