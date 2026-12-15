@@ -4,10 +4,12 @@ on:
   push:
     paths:
       - 'desktop/**'
+      - 'mobile/**'
       - '.github/workflows/desktop-build.yml'
   pull_request:
     paths:
       - 'desktop/**'
+      - 'mobile/**'
       - '.github/workflows/desktop-build.yml'
   workflow_dispatch:
 

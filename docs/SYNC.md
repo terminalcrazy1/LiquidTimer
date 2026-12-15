@@ -4,7 +4,7 @@ LiquidTimer can sync timers and history between the iOS app and the Windows desk
 
 There is no backend server to run. You bring the Firebase project, and both apps bring the same API key, database URL, and sync code.
 
-Source: `Sources/LiquidTimer/Services/SyncManager.swift`, `desktop/LiquidTimer.Core/SyncService.cs`, `StateMerge.cs`, `HistoryMerge.cs`, and `SseParser.cs`.
+Source: `mobile/Sources/LiquidTimer/Services/SyncManager.swift`, `desktop/LiquidTimer.Core/SyncService.cs`, `StateMerge.cs`, `HistoryMerge.cs`, and `SseParser.cs`.
 
 ## Firebase setup (Spark free plan)
 

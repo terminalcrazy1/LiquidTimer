@@ -2,10 +2,10 @@
 
 ## Repo + CI
 
-- No `Package.swift`. XcodeGen `project.yml` generate `.xcodeproj`.
+- No `Package.swift`. XcodeGen `mobile/project.yml` generates `mobile/LiquidTimer.xcodeproj`.
 - Scheme name `LiquidTimer`. CI runs `xcodegen generate`, then `xcodebuild` Release unsigned, then zip IPA.
 - Targets iOS 26, Swift 6.
-- `.github/workflows/ios-build.yml` stay unchanged. Existing workflow builds unsigned IPA.
+- `.github/workflows/ios-build.yml` builds the app from `mobile/` and produces the unsigned IPA.
 - App entry point `@main` App struct.
 
 ## UI — native Liquid Glass

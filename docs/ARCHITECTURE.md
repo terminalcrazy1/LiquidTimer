@@ -6,20 +6,20 @@ LiquidTimer has an iOS SwiftUI app and a Windows WPF desktop client in `desktop/
 
 | Path | Role |
 | --- | --- |
-| `Sources/LiquidTimer/App/LiquidTimerApp.swift` | `@main` app entry. Creates the shared `TimerStore` and `SyncManager` and injects them as environment objects (`LiquidTimerApp.swift:4-20`). |
-| `Sources/LiquidTimer/Models/Models.swift` | Codable model types, reset scheduling math, and time formatting. |
-| `Sources/LiquidTimer/Services/TimerStore.swift` | Single source of truth: persistence, ticker, timer folding, alarms, resets, notifications, sync hooks. |
-| `Sources/LiquidTimer/Services/SyncManager.swift` | Firebase sync: anonymous auth, config, realtime SSE stream, coalesced push, safety polling, pull-merge-push reconcile against a base snapshot, three-way state merge, history merge. |
-| `Sources/LiquidTimer/Services/AlarmPlayer.swift` | Foreground alarm audio session, haptics, and looping WAV playback. |
-| `Sources/LiquidTimer/Services/NotificationDelegate.swift` | `UNUserNotificationCenterDelegate` and notification auth state mapping. |
-| `Sources/LiquidTimer/Views/ContentView.swift` | Ambient background, tab bar, scene-phase hooks including the inactive hook, alarm overlay. |
-| `Sources/LiquidTimer/Views/TimersView.swift` | Timer cards, linked group badge, global Start/Stop, add/edit entry points. |
-| `Sources/LiquidTimer/Views/TimerEditorSheet.swift` | Add/edit form, standalone or linked group choice, per-member direction/target/rule editors, member add/remove, confirmed delete. |
-| `Sources/LiquidTimer/Views/AdjustTimerSheet.swift` | Adjust sheet: add/subtract duration with a result preview. |
-| `Sources/LiquidTimer/Views/HistoryView.swift` | Newest-first history list and clear action. |
-| `Sources/LiquidTimer/Views/SettingsView.swift` | Notification permission, alarm sound toggle, sync settings card, app info. |
-| `Sources/LiquidTimer/Resources/` | `alarm.wav` and the `Assets.xcassets` catalog. |
-| `project.yml` | XcodeGen project definition for the iOS app target. |
+| `mobile/Sources/LiquidTimer/App/LiquidTimerApp.swift` | `@main` app entry. Creates the shared `TimerStore` and `SyncManager` and injects them as environment objects (`LiquidTimerApp.swift:4-20`). |
+| `mobile/Sources/LiquidTimer/Models/Models.swift` | Codable model types, reset scheduling math, and time formatting. |
+| `mobile/Sources/LiquidTimer/Services/TimerStore.swift` | Single source of truth: persistence, ticker, timer folding, alarms, resets, notifications, sync hooks. |
+| `mobile/Sources/LiquidTimer/Services/SyncManager.swift` | Firebase sync: anonymous auth, config, realtime SSE stream, coalesced push, safety polling, pull-merge-push reconcile against a base snapshot, three-way state merge, history merge. |
+| `mobile/Sources/LiquidTimer/Services/AlarmPlayer.swift` | Foreground alarm audio session, haptics, and looping WAV playback. |
+| `mobile/Sources/LiquidTimer/Services/NotificationDelegate.swift` | `UNUserNotificationCenterDelegate` and notification auth state mapping. |
+| `mobile/Sources/LiquidTimer/Views/ContentView.swift` | Ambient background, tab bar, scene-phase hooks including the inactive hook, alarm overlay. |
+| `mobile/Sources/LiquidTimer/Views/TimersView.swift` | Timer cards, linked group badge, global Start/Stop, add/edit entry points. |
+| `mobile/Sources/LiquidTimer/Views/TimerEditorSheet.swift` | Add/edit form, standalone or linked group choice, per-member direction/target/rule editors, member add/remove, confirmed delete. |
+| `mobile/Sources/LiquidTimer/Views/AdjustTimerSheet.swift` | Adjust sheet: add/subtract duration with a result preview. |
+| `mobile/Sources/LiquidTimer/Views/HistoryView.swift` | Newest-first history list and clear action. |
+| `mobile/Sources/LiquidTimer/Views/SettingsView.swift` | Notification permission, alarm sound toggle, sync settings card, app info. |
+| `mobile/Sources/LiquidTimer/Resources/` | `alarm.wav` and the `Assets.xcassets` catalog. |
+| `mobile/project.yml` | XcodeGen project definition for the iOS app target. |
 | `.github/workflows/ios-build.yml` | Unsigned IPA CI build. |
 
 Desktop files:
@@ -162,8 +162,8 @@ Entries from all groups are sorted by `periodEnd` before appending, so history i
 
 - `AppIcon.appiconset/Contents.json` maps a single `AppIcon-1024.png` for default, dark, and tinted appearances (`Resources/Assets.xcassets/AppIcon.appiconset/Contents.json`). The PNG is 1024x1024 RGB with no alpha channel.
 - `alarm.wav` is a RIFF WAVE file (about 176 KB) loaded from the bundle by filename `alarm` (`AlarmPlayer.swift:18-20`). The desktop project links the same file as content (`desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj:4-6`, `desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj:20-24`).
-- `Assets.xcassets` contains an `AccentColor` colorset; `project.yml` sets `ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon` and `ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor`.
-- `project.yml` defines app target `LiquidTimer` with recursive source path `Sources/LiquidTimer`, bundle ID `com.terminalcrazy1.LiquidTimer`, iOS 26.0 deployment, Swift 6.0, `SWIFT_STRICT_CONCURRENCY: complete`, device family 1,2, portrait orientation, and generated Info.plist. The scheme is `LiquidTimer` (`project.yml:1-41`).
+- `Assets.xcassets` contains an `AccentColor` colorset; `mobile/project.yml` sets `ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon` and `ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor`.
+- `mobile/project.yml` defines app target `LiquidTimer` with recursive source path `Sources/LiquidTimer`, bundle ID `com.terminalcrazy1.LiquidTimer`, iOS 26.0 deployment, Swift 6.0, `SWIFT_STRICT_CONCURRENCY: complete`, device family 1,2, portrait orientation, and generated Info.plist. The scheme is `LiquidTimer` (`mobile/project.yml:1-41`).
 
 ## Sync architecture
 
@@ -254,7 +254,7 @@ The iOS code targets Swift 6 with complete strict concurrency checking.
 
 What is confirmed:
 
-- Static review of all iOS source, model, view, resource, `project.yml`, and `ios-build.yml` files, plus the desktop source and sync implementations.
+- Static review of all iOS source, model, view, resource, `mobile/project.yml`, and `ios-build.yml` files, plus the desktop source and sync implementations.
 - Desktop Core tests pass in Release across `TimerStoreTests`, `JsonParityTests`, `SyncServiceTests`, `SseParserTests`, `HistoryMergeTests`, `StateMergeTests`, and `SyncUpgradeTests` (132 tests, 0 warnings). The WPF Release build completes with no errors or warnings, and the desktop exe launch was verified locally on Windows 11.
 - The self-contained publish, ISCC build, silent install, launch, and silent uninstall were verified locally on Windows 11. Uninstall kept `%LOCALAPPDATA%\LiquidTimer\state.json`.
 - `.github/workflows/desktop-build.yml` is configured for `windows-latest` with .NET `10.0.x` to test Core, Release-build the WPF app, publish, build the installer, and upload artifacts.

@@ -28,7 +28,7 @@ iOS:
 - iOS 26 SDK and deployment target
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen) to generate the Xcode project (`brew install xcodegen`)
 
-There is no `Package.swift`. The project is defined by `project.yml`.
+There is no `Package.swift`. The project is defined by `mobile/project.yml`.
 
 Windows desktop:
 
@@ -40,6 +40,7 @@ The desktop solution lives at `desktop/LiquidTimer.Desktop.sln` and uses no thir
 ## Quick start
 
 ```sh
+cd mobile
 xcodegen generate
 open LiquidTimer.xcodeproj
 ```
@@ -47,6 +48,7 @@ open LiquidTimer.xcodeproj
 Then pick the `LiquidTimer` scheme and run on an iOS 26 simulator or device. You can also build unsigned from the command line:
 
 ```sh
+cd mobile
 xcodegen generate
 xcodebuild \
   -project LiquidTimer.xcodeproj \
@@ -161,29 +163,30 @@ LiquidTimer/
 │   ├── ARCHITECTURE.md
 │   ├── SPEC.md
 │   └── SYNC.md
-├── project.yml
-├── README.md
-└── Sources/LiquidTimer/
-    ├── App/LiquidTimerApp.swift
-    ├── Models/Models.swift
-    ├── Services/
-    │   ├── AlarmPlayer.swift
-    │   ├── NotificationDelegate.swift
-    │   ├── SyncManager.swift
-    │   └── TimerStore.swift
-    ├── Views/
-    │   ├── AdjustTimerSheet.swift
-    │   ├── ContentView.swift
-    │   ├── HistoryView.swift
-    │   ├── SettingsView.swift
-    │   ├── TimerEditorSheet.swift
-    │   └── TimersView.swift
-    └── Resources/
-        ├── alarm.wav
-        └── Assets.xcassets/
+├── mobile/
+│   ├── project.yml
+│   └── Sources/LiquidTimer/
+│       ├── App/LiquidTimerApp.swift
+│       ├── Models/Models.swift
+│       ├── Services/
+│       │   ├── AlarmPlayer.swift
+│       │   ├── NotificationDelegate.swift
+│       │   ├── SyncManager.swift
+│       │   └── TimerStore.swift
+│       ├── Views/
+│       │   ├── AdjustTimerSheet.swift
+│       │   ├── ContentView.swift
+│       │   ├── HistoryView.swift
+│       │   ├── SettingsView.swift
+│       │   ├── TimerEditorSheet.swift
+│       │   └── TimersView.swift
+│       └── Resources/
+│           ├── alarm.wav
+│           └── Assets.xcassets/
+└── README.md
 ```
 
-The desktop app reuses `Sources/LiquidTimer/Resources/alarm.wav` as a linked content file.
+The desktop app reuses `mobile/Sources/LiquidTimer/Resources/alarm.wav` as a linked content file.
 
 ## CI
 

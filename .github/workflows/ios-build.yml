@@ -3,7 +3,13 @@ name: Build unsigned iOS IPA
 on:
   workflow_dispatch:
   push:
+    paths:
+      - 'mobile/**'
+      - '.github/workflows/ios-build.yml'
   pull_request:
+    paths:
+      - 'mobile/**'
+      - '.github/workflows/ios-build.yml'
 
 permissions:
   contents: read
@@ -12,6 +18,9 @@ jobs:
   build:
     runs-on: macos-latest
     timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: mobile
 
     steps:
       - name: Checkout repository
@@ -61,7 +70,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: LiquidTimer-unsigned-${{ github.sha }}
-          path: build/LiquidTimer-unsigned.ipa
+          path: mobile/build/LiquidTimer-unsigned.ipa
           if-no-files-found: error
           retention-days: 14
 
@@ -70,5 +79,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: LiquidTimer-build-log-${{ github.sha }}
-          path: build.log
+          path: mobile/build.log
           if-no-files-found: warn
