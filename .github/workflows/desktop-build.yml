@@ -27,3 +27,50 @@ jobs:
 
       - name: Build Desktop WPF (Release)
         run: dotnet build desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj -c Release
+
+      - name: Publish Desktop (self-contained win-x64)
+        run: dotnet publish desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj -c Release -r win-x64 --self-contained true -p:PublishReadyToRun=true -o desktop/artifacts/publish
+
+      - name: Ensure Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $alt = Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"
+            if (Test-Path $alt) {
+              $iscc = $alt
+            } else {
+              choco install innosetup -y --no-progress
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+          }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found at $iscc" }
+          "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build Installer
+        shell: pwsh
+        run: |
+          & $env:ISCC "desktop\installer\LiquidTimer.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path "desktop\artifacts\installer\LiquidTimer-Setup.exe")) { throw "Installer not produced" }
+
+      - name: Package Portable Zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "desktop\artifacts\publish\*" -DestinationPath "desktop\artifacts\LiquidTimer-Portable-win-x64.zip" -Force
+
+      - name: Upload Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiquidTimer-Installer
+          path: desktop/artifacts/installer/LiquidTimer-Setup.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Portable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiquidTimer-Portable-win-x64
+          path: desktop/artifacts/LiquidTimer-Portable-win-x64.zip
+          if-no-files-found: error
+          retention-days: 30

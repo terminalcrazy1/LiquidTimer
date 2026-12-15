@@ -17,5 +17,6 @@ desktop/**/*.msix
 desktop/**/*.msixbundle
 desktop/**/BundleArtifacts/
 desktop/**/TestResults/
+desktop/artifacts/
 *.user
 .vs/
