@@ -150,6 +150,8 @@ public sealed class SyncService : IDisposable
         if (baseSignature != _baseConfigSignature)
         {
             _baseConfigSignature = baseSignature;
+            Config.LastRemoteUpdatedAt = 0;
+            Config.LastRemoteETag = null;
             Config.SetBaseState(null);
         }
         SaveConfig();
@@ -733,40 +735,10 @@ public sealed class SyncService : IDisposable
         }
     }
 
-    /// <summary>Unconditional PUT of the local state (used for initial push / tests).</summary>
+    /// <summary>Safe reconcile (pull-merge-push); never unconditionally overwrites the remote document.</summary>
     public async Task PushAsync()
     {
-        if (_disposed)
-        {
-            return;
-        }
-        if (!Config.Enabled)
-        {
-            SetStatus(SyncStatusKind.Disabled, "Sync disabled");
-            return;
-        }
-        Config.Normalize();
-        await _gate.WaitAsync();
-        try
-        {
-            SetStatus(SyncStatusKind.Syncing, "Syncing…");
-            var snapshotDirtyAt = _dirty ? _dirtyAtMs : 0;
-            var envelope = BuildEnvelope(snapshotDirtyAt);
-            var result = await SendPutAsync(envelope, ifMatch: null);
-            if (!result.Success)
-            {
-                throw new InvalidOperationException($"HTTP {(int)result.StatusCode}: {result.Body}");
-            }
-            CommitPush(envelope, result.ETag, snapshotDirtyAt: snapshotDirtyAt);
-        }
-        catch (Exception ex)
-        {
-            SetStatus(SyncStatusKind.Error, ex.Message);
-        }
-        finally
-        {
-            _gate.Release();
-        }
+        await PullAsync();
     }
 
     // MARK: - Core pull/push
@@ -809,7 +781,9 @@ public sealed class SyncService : IDisposable
             if (_dirty)
             {
                 var pendingSnapshot = _dirtyAtMs;
-                if (env.DeviceId != Config.DeviceId)
+                // With a known base the remote is unchanged, so push local state as-is
+                // (preserving local history deletions/clears). Without a base keep the union fallback.
+                if (env.DeviceId != Config.DeviceId && Config.BaseState() is null)
                 {
                     MergeLocalHistoryWithRemote(env.State.History);
                 }

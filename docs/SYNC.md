@@ -115,7 +115,7 @@ Every sync runs the same pull-merge-push cycle against a persisted base snapshot
 1. `GET` the document with `X-Firebase-ETag: true`.
 2. If the document is missing or `null`, push the local state with no `If-Match`.
 3. If the remote `schema` is neither `2` nor legacy `1`, fail with `Unsupported sync schema <N>`.
-4. If the remote `updatedAt` is at or below the last value seen, the app already handled that revision. If local changes are pending, it merges remote history into local (unless the remote write is its own echo) and pushes them conditionally. Otherwise it records the remote as the base snapshot, promotes a legacy schema `1` document to `2` with a conditional push, or reports `Synced`.
+4. If the remote `updatedAt` is at or below the last value seen, the app already handled that revision. If local changes are pending, it pushes them conditionally: when a base snapshot exists it sends local state as-is, which keeps local history deletions and clears (such as Clear History). Without a base snapshot, or when the remote write is another device's, it first merges remote history into local with the union fallback. Otherwise it records the remote as the base snapshot, promotes a legacy schema `1` document to `2` with a conditional push, or reports `Synced`.
 5. If the remote `deviceId` is the app's own, it records the revision, ETag, and base snapshot but never applies or merges the payload. This handles an echo of the app's own write. Pending local changes are still pushed; a clean legacy document is promoted to schema `2`.
 6. Otherwise it merges base, local snapshot, and remote state. The local state and dirty metadata are snapshotted before the fetch, and a local save that races the fetch re-runs the cycle once with a fresh snapshot.
 7. If the local state is clean, the app adopts the merged state. If the merge differs from the remote state, or the remote was legacy schema `1`, it pushes the merged state conditionally with the remote `changedAt`.
@@ -126,7 +126,7 @@ Every sync runs the same pull-merge-push cycle against a persisted base snapshot
 
 The merge is deterministic and shared between iOS `SyncManager.mergeStates` and desktop `StateMerge.Merge`. Inputs are not mutated.
 
-- **History:** union of remote and local entries by lowercase `id`. Remote entries win duplicate ids. Entries sort by `periodEnd` ascending, then lowercase `id` ascending, and the newest 1000 are kept (`HistoryLimit`).
+- **History:** resolved by lowercase entry `id` over base, local, and remote, the same way as timer units. If both sides have the same entry, it stays. If only remote changed it from base, local wins; if only local changed, remote wins. If local deleted the entry, remote's copy wins; if remote deleted it, the deletion wins, so Clear History propagates across devices. If both changed it, or the entry is new, remote wins. When there is no base snapshot, the merge falls back to the union of remote and local entries with remote copies winning duplicate ids. Entries sort by `periodEnd` ascending, then lowercase `id` ascending, and the newest 1000 are kept (`HistoryLimit`).
 - **Timer units:** resolved by id over base, local, and remote. If only one side changed a field from base, that change is kept. If both sides changed the same field, or the field is new, remote wins. If local deleted the unit, remote's copy wins; if remote deleted it, the deletion wins.
 - **Scalars (`soundEnabled`, `hasSeeded`):** the same field pick. A side that differs from base wins; if both differ, remote wins.
 - **Runtime (`isRunning`, plus each unit's `accumulatedSeconds` and `startedAt`):** taken as one coherent set from the preferred side instead of per field. A clean local state prefers the remote side. A dirty local state compares runtime against the base snapshot, where runtime equality means the same `isRunning` and the same per-unit `accumulatedSeconds` and `startedAt`, ignoring idle zero units (0 seconds and no `startedAt`):
@@ -167,11 +167,13 @@ Synced `AppState` never carries sync settings. They live apart from it on each d
 
 Each device keeps its own `deviceId`, refresh token, last remote `updatedAt`, last remote ETag, merged base snapshot, and pending dirty state. Dirty state survives restarts: it is restored on launch and cleared when a push commits against an unchanged dirty snapshot or the app adopts a remote state.
 
+Changing the database URL or sync code points at a different remote document, so both apps reset the last remote `updatedAt`, ETag, and base snapshot. Pending dirty state is kept. On both apps, changing the API key, database URL, or sync code while sync is enabled and the app is active restarts the stream and runs a reconcile. On iOS, a database URL or sync code change also clears the refresh token.
+
 ## Limitations
 
 - Concurrent edits to the same non-runtime timer field or scalar resolve to the remote value. Edits to different fields survive, and edits to different timers survive. Runtime state (`isRunning`, `accumulatedSeconds`, `startedAt`) comes whole from one side, so a concurrent Start on one device and Stop on the other can still flip which runtime survives.
 - There is no running-control lock or first-join guard yet. A device that syncs into a shared running session adopts the merged runtime, and nothing prevents two devices from issuing Start or Stop at the same moment.
-- History entries are merged by `id`, so entries from concurrent edits are not dropped. Remote copies win duplicate ids and the merged list keeps the newest 1000.
+- History entries merge by `id` over base, with remote winning conflicts and deletions. Deletes from one device only fail to propagate when there is no base snapshot; the union fallback then brings the entry back. The merged list keeps the newest 1000.
 - Dirty state persists across restarts, so an edit made while offline is pushed once the app syncs again.
 - The sync code is a shared secret. Anyone with the code, the database URL, and the API key can read and write the document.
 - Anonymous auth creates users, not accounts tied to a person. The database rules above allow any anonymous user; they do not grant ownership per user or per sync code.

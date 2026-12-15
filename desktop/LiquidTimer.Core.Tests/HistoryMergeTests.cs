@@ -1,24 +1,11 @@
 using LiquidTimer.Core;
 using Xunit;
+using static LiquidTimer.Core.Tests.TestSupport;
 
 namespace LiquidTimer.Core.Tests;
 
 public class HistoryMergeTests
 {
-    private static readonly DateTimeOffset T0 = DateTimeOffset.Parse("2026-12-14T09:00:00Z");
-
-    private static HistoryEntry Entry(string id, DateTimeOffset end, string name = "unit") => new()
-    {
-        Id = Guid.Parse(id),
-        UnitID = Guid.Parse("11111111-1111-1111-1111-111111111111"),
-        UnitName = name,
-        ResetType = ResetType.Manual,
-        PeriodStart = end.AddMinutes(-1),
-        PeriodEnd = end,
-        FinalElapsed = 10,
-        FinalRemaining = 0,
-    };
-
     [Fact]
     public void Merge_UnionsAndDedupesByEntryId_KeepingPrimaryCopy()
     {
@@ -96,5 +83,83 @@ public class HistoryMergeTests
     {
         var merged = HistoryMerge.Merge(null, null);
         Assert.Empty(merged);
+    }
+
+    [Fact]
+    public void Merge_ThreeWay_ClearHistory_SyncsDeletion()
+    {
+        var a = Entry("aaaaaaaa-0000-0000-0000-000000000001", T0.AddSeconds(10), "A");
+        var b = Entry("bbbbbbbb-0000-0000-0000-000000000002", T0.AddSeconds(20), "B");
+
+        var merged = HistoryMerge.Merge([a, b], [a, b], []);
+
+        Assert.Empty(merged);
+    }
+
+    [Fact]
+    public void Merge_ThreeWay_ClearLocal_RemoteAddsC_KeepsNewRemoteEntry()
+    {
+        var a = Entry("aaaaaaaa-0000-0000-0000-000000000001", T0.AddSeconds(10), "A");
+        var b = Entry("bbbbbbbb-0000-0000-0000-000000000002", T0.AddSeconds(20), "B");
+        var c = Entry("cccccccc-0000-0000-0000-000000000003", T0.AddSeconds(30), "C");
+
+        var merged = HistoryMerge.Merge([a, b], [a, b, c], []);
+
+        var only = Assert.Single(merged);
+        Assert.Equal(c.Id, only.Id);
+    }
+
+    [Fact]
+    public void Merge_ThreeWay_LocalAddRemoteAdd_UnionSorted()
+    {
+        var a = Entry("aaaaaaaa-0000-0000-0000-000000000001", T0.AddSeconds(10), "A");
+        var c = Entry("cccccccc-0000-0000-0000-000000000003", T0.AddSeconds(30), "Remote C");
+        var d = Entry("dddddddd-0000-0000-0000-000000000004", T0.AddSeconds(40), "Local D");
+
+        var merged = HistoryMerge.Merge([a], [a, c], [a, d]);
+
+        Assert.Equal(
+            [a.Id, c.Id, d.Id],
+            merged.Select(e => e.Id).ToArray());
+    }
+
+    [Fact]
+    public void Merge_ThreeWay_LocalDeletesRemoteEdits_RemoteEditWins()
+    {
+        var baseEntry = Entry("aaaaaaaa-0000-0000-0000-000000000001", T0.AddSeconds(10), "Base");
+        var remoteEdit = Entry("aaaaaaaa-0000-0000-0000-000000000001", T0.AddSeconds(10), "Remote Edit");
+
+        var merged = HistoryMerge.Merge([baseEntry], [remoteEdit], []);
+
+        var only = Assert.Single(merged);
+        Assert.Equal("Remote Edit", only.UnitName);
+    }
+
+    [Fact]
+    public void Merge_ThreeWay_RemoteDeletesLocalUnchanged_Removed()
+    {
+        var a = Entry("aaaaaaaa-0000-0000-0000-000000000001", T0.AddSeconds(10), "A");
+        var b = Entry("bbbbbbbb-0000-0000-0000-000000000002", T0.AddSeconds(20), "B");
+
+        var merged = HistoryMerge.Merge([a, b], [b], [a, b]);
+
+        var only = Assert.Single(merged);
+        Assert.Equal(b.Id, only.Id);
+    }
+
+    [Fact]
+    public void Merge_ThreeWay_NullBase_UnionFallback_RemotePrimary()
+    {
+        var sharedId = "aaaaaaaa-0000-0000-0000-000000000001";
+        var localShared = Entry(sharedId, T0.AddSeconds(20), "Local Shared");
+        var remoteShared = Entry(sharedId, T0.AddSeconds(20), "Remote Shared");
+        var remoteOnly = Entry("bbbbbbbb-0000-0000-0000-000000000002", T0.AddSeconds(10), "Remote Only");
+
+        var merged = HistoryMerge.Merge(null, [remoteOnly, remoteShared], [localShared]);
+
+        Assert.Equal(
+            [remoteOnly.Id, remoteShared.Id],
+            merged.Select(e => e.Id).ToArray());
+        Assert.Equal("Remote Shared", merged.Single(e => e.Id == Guid.Parse(sharedId)).UnitName);
     }
 }

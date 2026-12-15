@@ -18,7 +18,7 @@ Both clients can sync timers and history through your own free Firebase project.
 - **Settings** — notification permission status with request/refresh actions, alarm sound toggle, and app info.
 - **Seeded data** — on first launch the app seeds a linked group with two countdowns: Screen Time (20h) and Violent / FPS (5h).
 
-The Windows desktop client has the same features: timer cards, linked groups, global Start / Stop, the timer editor, adjust dialog, history capped at 1000, settings, alarms, and the same seeded timers. It persists to `%LOCALAPPDATA%\LiquidTimer\state.json` and uses native Windows light/dark theming with a Mica backdrop. Its app icon is a multi-size `AppIcon.ico` (7 sizes, 16 to 256 px) built from the iOS glass icon, embedded in the exe, the window, and the installer.
+The Windows desktop client has the same features: timer cards, linked groups, global Start / Stop, the timer editor, adjust dialog, history capped at 1000, settings, alarms, and the same seeded timers. It persists to `%LOCALAPPDATA%\LiquidTimer\state.json` and uses native Windows light/dark theming with a Mica backdrop. The Timers footer shows a Running/Stopped pill, the active Start or Stop button is emphasized while the other is dimmed, and the active tab is marked with an accent pill and underline. Its app icon is a multi-size `AppIcon.ico` (7 sizes, 16 to 256 px) built from the iOS glass icon, embedded in the exe, the window, and the installer.
 
 ## Requirements
 
@@ -98,7 +98,7 @@ Sync is optional and off by default. You supply a free Firebase project; the app
 Every sync runs the same pull-merge-push cycle against a persisted base snapshot: the last state each app synced or adopted. Merges are three-way, over base, local, and remote:
 
 - Timer fields merge per field. If only one side changed a field, that change is kept. If both changed the same field, or local deleted a timer that the remote still has, the remote wins. A remote deletion wins.
-- History entries merge by `id` as a union, with remote copies winning duplicate ids.
+- History entries merge by `id` over base, local, and remote. If only one side changed an entry, that change is kept. If local deleted an entry, the remote copy comes back; if remote deleted it, the deletion wins, so Clear History reaches every device. Conflicts and new entries go to remote. Without a base snapshot, the lists are unioned with remote copies winning duplicate ids, so a deletion can fail to propagate then. The merged list keeps the newest 1000 entries.
 - Setting changes resolve per field the same way: a side that differs from base wins, and the remote breaks a tie.
 - Running state (`isRunning` plus each timer's accumulated seconds and start timestamp) moves as one block, not per field. A clean local state takes the remote running state. With a dirty local state and a base snapshot, each side's running state is compared against the base: if only local differs from the base, local wins; if only remote differs, remote wins; if both differ, the later timestamp wins (local dirty time against remote `changedAt`). Without a base snapshot, the timestamp comparison decides. This stops an unrelated local edit from keeping a timer running after another device stopped it. If the merged state is stopped, every timer's start timestamp is cleared.
 
@@ -136,6 +136,7 @@ LiquidTimer/
 │   │   ├── StateMergeTests.cs
 │   │   ├── SyncServiceTests.cs
 │   │   ├── SyncUpgradeTests.cs
+│   │   ├── TestSupport.cs
 │   │   └── TimerStoreTests.cs
 │   └── LiquidTimer.Desktop/
 │       ├── App.xaml
@@ -202,7 +203,7 @@ The job installs XcodeGen, runs `xcodegen generate`, builds the `LiquidTimer` sc
 
 Desktop:
 
-- `dotnet test desktop/LiquidTimer.Core.Tests/LiquidTimer.Core.Tests.csproj -c Release` — 130 tests pass.
+- `dotnet test desktop/LiquidTimer.Core.Tests/LiquidTimer.Core.Tests.csproj -c Release` — 132 tests pass with 0 warnings.
 - `dotnet build desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj -c Release` — builds clean with the embedded `AppIcon.ico`.
 - The Release executable was launched locally on Windows 11 and opened a window.
 - The self-contained publish and the Inno Setup installer were built locally. A silent install put the exe and `Assets/alarm.wav` in `%LOCALAPPDATA%\Programs\LiquidTimer`, added the Start Menu shortcut, and launched. A silent uninstall removed the install folder and shortcut and left `%LOCALAPPDATA%\LiquidTimer\state.json` in place.

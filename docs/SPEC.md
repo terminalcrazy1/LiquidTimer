@@ -75,7 +75,7 @@
 - Reviewer static audit of code + spec.
 - iOS CI only compiles and packages; it does not run unit tests.
 - Manager commit, push, then CI build + IPA artifact.
-- Desktop: `.github/workflows/desktop-build.yml` runs the 130 Core tests, a WPF Release build, a self-contained `win-x64` publish, and the Inno Setup installer. See `docs/SYNC.md` for sync behavior.
+- Desktop: `.github/workflows/desktop-build.yml` runs the 132 Core tests, a WPF Release build, a self-contained `win-x64` publish, and the Inno Setup installer. See `docs/SYNC.md` for sync behavior.
 
 ## Sync (summary)
 
@@ -83,7 +83,7 @@ Optional Firebase Realtime Database sync. Anonymous auth. API key, database URL,
 
 - Transport: SSE stream while active, plus a 10s safety poll that always runs while active and enabled. SSE stays the fast path.
 - Cycle: pull, merge, push against a persisted base snapshot (`lastSyncedState` on iOS, `lastSyncedStateJson` on desktop).
-- Merge rules: history is remote-primary, unioned by id, sorted, capped at 1000; units merge per field, remote wins same-field and deletion conflicts; settings (scalars) remote wins ties; runtime (`isRunning` plus each unit's `accumulatedSeconds`/`startedAt`) comes whole from one side.
+- Merge rules: history merges base-aware three-way per id (remote wins conflicts and deletions; a local deletion is restored when remote still has the entry; Clear History propagates; base-nil falls back to a remote-primary union), sorted by `periodEnd` then id, capped at 1000; units merge per field, remote wins same-field and deletion conflicts; settings (scalars) remote wins ties; runtime (`isRunning` plus each unit's `accumulatedSeconds`/`startedAt`) comes whole from one side.
 - Runtime preference: clean local prefers remote. Dirty local with a base snapshot compares each side with base runtime equality (`isRunning` plus per-unit `accumulatedSeconds`/`startedAt`, ignoring idle zero units): only local changed -> local; only remote changed -> remote; both changed -> local if `dirtyAt >= remote changedAt`, else remote. No base -> timestamp comparison. Unrelated local edits no longer keep a device running after the other device stopped.
 - Stopped state clears every unit's `startedAt`. `TimerStore` counts `startedAt` toward elapsed only while running, and `applyRemote` sanitizes stopped snapshots.
 - HTTP 412: re-pull, merge, retry once. A local save that races a fetch re-runs the cycle. An own echo is never applied.
@@ -98,7 +98,8 @@ Optional Firebase Realtime Database sync. Anonymous auth. API key, database URL,
 ## Desktop
 
 - WPF client on `net10.0-windows`, parity with iOS. Core logic lives in `desktop/LiquidTimer.Core`.
-- `desktop-build.yml` runs the 130 Core tests, WPF Release build, self-contained publish, and Inno Setup installer.
+- `desktop-build.yml` runs the 132 Core tests, WPF Release build, self-contained publish, and Inno Setup installer.
+- Desktop UI: Timers footer shows a Running/Stopped pill with Start emphasized when stopped and Stop emphasized when running; disabled buttons are dimmed; the active nav tab uses an accent pill and underline while inactive tabs are muted.
 - Multi-size `AppIcon.ico` (16–256) is embedded as the exe icon, used as the WPF `Window.Icon`, and set as `SetupIconFile`.
 - Installer: in-place upgrade via the same `AppId`, `CloseApplications`, preserves `%LOCALAPPDATA%` data.
 - Not yet: auto-update, downgrade guard, AppMutex.

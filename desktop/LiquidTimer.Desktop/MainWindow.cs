@@ -22,6 +22,7 @@ public sealed class MainWindow : Window
     private readonly TextBlock _alarmNamesText;
     private readonly Dictionary<string, FrameworkElement> _pages = new();
     private readonly Dictionary<string, Button> _navButtons = new();
+    private readonly Dictionary<string, Border> _navUnderlines = new();
     private int _tickCount;
 
     public MainWindow()
@@ -144,10 +145,25 @@ public sealed class MainWindow : Window
     private void AddNavButton(StackPanel nav, string key, string label)
     {
         var button = Ui.Button(label);
-        button.Margin = new Thickness(0, 0, 8, 0);
         button.Click += (_, _) => SelectPage(key);
+        var underline = new Border
+        {
+            Height = 2,
+            CornerRadius = new CornerRadius(1),
+            Margin = new Thickness(0, 3, 0, 0),
+            Background = Brushes.Transparent,
+        };
+        var item = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 8, 0),
+        };
+        item.Children.Add(button);
+        item.Children.Add(underline);
         _navButtons[key] = button;
-        nav.Children.Add(button);
+        _navUnderlines[key] = underline;
+        nav.Children.Add(item);
     }
 
     private void SelectPage(string key)
@@ -157,11 +173,20 @@ public sealed class MainWindow : Window
         {
             var active = navKey == key;
             button.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
-            Ui.SetBrush(
-                button,
-                Control.ForegroundProperty,
-                active ? Ui.AccentTextKey : Ui.PrimaryKey,
-                active ? Ui.AccentFallback : Ui.PrimaryFallback);
+            if (active)
+            {
+                Ui.SetBrush(button, Control.BackgroundProperty, Ui.AccentFillKey, Ui.AccentFallback);
+                Ui.SetBrush(button, Control.ForegroundProperty, Ui.AccentForegroundKey, SystemColors.HighlightTextBrush);
+                Ui.SetBrush(button, Control.BorderBrushProperty, Ui.AccentFillKey, Ui.AccentFallback);
+                Ui.SetBrush(_navUnderlines[navKey], Border.BackgroundProperty, Ui.AccentFillKey, Ui.AccentFallback);
+            }
+            else
+            {
+                button.Background = Brushes.Transparent;
+                button.BorderBrush = Brushes.Transparent;
+                Ui.SetBrush(button, Control.ForegroundProperty, Ui.SecondaryKey, Ui.SecondaryFallback);
+                _navUnderlines[navKey].Background = Brushes.Transparent;
+            }
         }
     }
 

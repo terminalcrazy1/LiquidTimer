@@ -1,12 +1,11 @@
 using LiquidTimer.Core;
 using Xunit;
+using static LiquidTimer.Core.Tests.TestSupport;
 
 namespace LiquidTimer.Core.Tests;
 
 public class StateMergeTests
 {
-    private static readonly DateTimeOffset T0 = DateTimeOffset.Parse("2026-12-14T09:00:00Z");
-
     private const string IdA = "aaaaaaaa-0000-0000-0000-000000000001";
     private const string IdB = "bbbbbbbb-0000-0000-0000-000000000002";
     private const string IdC = "cccccccc-0000-0000-0000-000000000003";
@@ -47,18 +46,6 @@ public class StateMergeTests
         IsRunning = isRunning,
         SoundEnabled = soundEnabled,
         HasSeeded = hasSeeded,
-    };
-
-    private static HistoryEntry Entry(string id, DateTimeOffset end, string name = "unit") => new()
-    {
-        Id = Guid.Parse(id),
-        UnitID = Guid.Parse("11111111-1111-1111-1111-111111111111"),
-        UnitName = name,
-        ResetType = ResetType.Manual,
-        PeriodStart = end.AddMinutes(-1),
-        PeriodEnd = end,
-        FinalElapsed = 10,
-        FinalRemaining = 0,
     };
 
     [Fact]
@@ -281,4 +268,5 @@ public class StateMergeTests
             ["A", "Local Low", "Remote New", "Local New"],
             merged.Units.Select(u => u.Name).ToArray());
     }
+
 }

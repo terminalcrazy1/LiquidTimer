@@ -1,413 +1,18 @@
 using System.Net;
-using System.Text;
 using System.Text.Json;
 using LiquidTimer.Core;
 using Xunit;
+using static LiquidTimer.Core.Tests.TestSupport;
+using static LiquidTimer.Core.Tests.TestHttp;
 
 namespace LiquidTimer.Core.Tests;
 
 public class SyncUpgradeTests
 {
-    private static readonly DateTimeOffset T0 = DateTimeOffset.Parse("2026-12-14T09:00:00Z");
-    private static readonly Guid DeviceId = Guid.Parse("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
-    private const string SignUpBody = "{\"idToken\":\"id-1\",\"refreshToken\":\"refresh-1\",\"expiresIn\":\"3600\"}";
-
-    private static readonly TimeSpan Debounce = TimeSpan.FromMilliseconds(50);
-    private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(7);
-    private static readonly TimeSpan Liveness = TimeSpan.FromSeconds(75);
-    private static readonly TimeSpan Reconnect = TimeSpan.FromSeconds(30);
-
-    private sealed record RecordedRequest(string Method, string Url, Dictionary<string, string> Headers, string Body)
-    {
-        public string? Header(string name) => Headers.TryGetValue(name, out var value) ? value : null;
-    }
-
-    private static bool IsSseRecord(RecordedRequest r) =>
-        r.Method == "GET" && (r.Header("Accept")?.Contains("text/event-stream", StringComparison.OrdinalIgnoreCase) ?? false);
-
-    private static bool IsDocGetRecord(RecordedRequest r) =>
-        r.Method == "GET" && r.Url.Contains("/sync/", StringComparison.Ordinal) && !IsSseRecord(r);
-
-    private static bool IsDocPutRecord(RecordedRequest r) =>
-        r.Method == "PUT" && r.Url.Contains("/sync/", StringComparison.Ordinal);
-
-    private static bool IsAuthSignUp(HttpRequestMessage r) =>
-        r.Method == HttpMethod.Post && r.RequestUri!.AbsoluteUri.Contains("accounts:signUp");
-
-    private static bool IsAuthRefresh(HttpRequestMessage r) =>
-        r.Method == HttpMethod.Post && r.RequestUri!.AbsoluteUri.Contains("securetoken.googleapis.com");
-
-    private static bool IsSse(HttpRequestMessage r) =>
-        r.Method == HttpMethod.Get &&
-        r.Headers.TryGetValues("Accept", out var values) &&
-        values.Any(v => v.Contains("text/event-stream", StringComparison.OrdinalIgnoreCase));
-
-    private static bool IsDocGet(HttpRequestMessage r) =>
-        r.Method == HttpMethod.Get && r.RequestUri!.AbsolutePath.Contains("/sync/") && !IsSse(r);
-
-    private static bool IsDocPut(HttpRequestMessage r) =>
-        r.Method == HttpMethod.Put && r.RequestUri!.AbsolutePath.Contains("/sync/");
-
-    private static HttpResponseMessage Json(HttpStatusCode status, string body, string? etag = null)
-    {
-        var response = new HttpResponseMessage(status)
-        {
-            Content = new StringContent(body, Encoding.UTF8, "application/json"),
-        };
-        if (etag is not null)
-        {
-            response.Headers.TryAddWithoutValidation("ETag", etag);
-        }
-        return response;
-    }
-
-    private static HttpResponseMessage SignUpResponse() => Json(HttpStatusCode.OK, SignUpBody);
-
-    private static string RemoteJson(long updatedAt, AppState state, Guid? deviceId = null, long? changedAt = null)
-    {
-        return JsonCodec.SerializeEnvelope(new SyncEnvelope
-        {
-            Schema = 2,
-            UpdatedAt = updatedAt,
-            ChangedAt = changedAt,
-            DeviceId = deviceId ?? Guid.Parse("99999999-9999-9999-9999-999999999999"),
-            State = state,
-        });
-    }
-
-    private static AppState RemoteState(string name = "Remote Timer")
-    {
-        return new AppState
-        {
-            HasSeeded = true,
-            SoundEnabled = true,
-            IsRunning = false,
-            History = [],
-            Units =
-            [
-                new TimerUnit
-                {
-                    Id = Guid.Parse("12345678-1234-1234-1234-123456789012"),
-                    Name = name,
-                    Kind = TimerKind.StandaloneUp,
-                    TargetSeconds = 500,
-                    AccumulatedSeconds = 3,
-                    CycleStart = T0,
-                    ResetRule = ResetRule.None(),
-                    IsEnabled = true,
-                },
-            ],
-        };
-    }
-
-    private static HistoryEntry Entry(string id, DateTimeOffset end, string name = "unit") => new()
-    {
-        Id = Guid.Parse(id),
-        UnitID = Guid.Parse("11111111-1111-1111-1111-111111111111"),
-        UnitName = name,
-        ResetType = ResetType.Manual,
-        PeriodStart = end.AddMinutes(-1),
-        PeriodEnd = end,
-        FinalElapsed = 10,
-        FinalRemaining = 0,
-    };
-
-    private static SyncConfig Config() => new()
-    {
-        Enabled = true,
-        ApiKey = "key-1",
-        DatabaseUrl = "https://demo.firebaseio.com/",
-        SyncCode = "  ABC123 ",
-        DeviceId = DeviceId,
-    };
-
-    private sealed class FakeHandler : HttpMessageHandler
-    {
-        private readonly object _lock = new();
-        private readonly List<RecordedRequest> _requests = [];
-        private readonly List<(Func<RecordedRequest, bool> Predicate, int Count, TaskCompletionSource Tcs)> _waiters = [];
-
-        public Func<HttpRequestMessage, string, HttpResponseMessage> Responder { get; set; } =
-            (_, _) => new HttpResponseMessage(HttpStatusCode.NotFound);
-
-        public IReadOnlyList<RecordedRequest> Requests
-        {
-            get
-            {
-                lock (_lock)
-                {
-                    return _requests.ToList();
-                }
-            }
-        }
-
-        public Task WaitForRequestCountAsync(Func<RecordedRequest, bool> predicate, int count)
-        {
-            lock (_lock)
-            {
-                if (_requests.Count(predicate) >= count)
-                {
-                    return Task.CompletedTask;
-                }
-                var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                _waiters.Add((predicate, count, tcs));
-                return tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            }
-        }
-
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            var body = request.Content is null ? string.Empty : await request.Content.ReadAsStringAsync(cancellationToken);
-            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var header in request.Headers)
-            {
-                headers[header.Key] = string.Join(",", header.Value);
-            }
-            var recorded = new RecordedRequest(request.Method.Method, request.RequestUri!.ToString(), headers, body);
-            lock (_lock)
-            {
-                _requests.Add(recorded);
-                for (var i = _waiters.Count - 1; i >= 0; i--)
-                {
-                    var waiter = _waiters[i];
-                    if (_requests.Count(waiter.Predicate) >= waiter.Count)
-                    {
-                        _waiters.RemoveAt(i);
-                        waiter.Tcs.TrySetResult();
-                    }
-                }
-            }
-            return Responder(request, body);
-        }
-    }
-
-    /// <summary>Deterministic injectable delay: zero durations complete immediately, others wait for Release/cancel.</summary>
-    private sealed class ManualDelay
-    {
-        private readonly object _lock = new();
-        private readonly List<(TimeSpan Duration, TaskCompletionSource Tcs)> _waiters = [];
-        private readonly Dictionary<TimeSpan, int> _counts = new();
-        private readonly List<(TimeSpan Duration, int Target, TaskCompletionSource Tcs)> _requestWaiters = [];
-
-        public Task Delay(TimeSpan duration, CancellationToken token)
-        {
-            if (duration <= TimeSpan.Zero)
-            {
-                return Task.CompletedTask;
-            }
-            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            lock (_lock)
-            {
-                _waiters.Add((duration, tcs));
-                _counts[duration] = _counts.TryGetValue(duration, out var c) ? c + 1 : 1;
-                var count = _counts[duration];
-                for (var i = _requestWaiters.Count - 1; i >= 0; i--)
-                {
-                    var waiter = _requestWaiters[i];
-                    if (waiter.Duration == duration && count >= waiter.Target)
-                    {
-                        _requestWaiters.RemoveAt(i);
-                        waiter.Tcs.TrySetResult();
-                    }
-                }
-            }
-            if (token.CanBeCanceled)
-            {
-                token.Register(() => tcs.TrySetCanceled(token));
-            }
-            return tcs.Task;
-        }
-
-        public int Count(TimeSpan duration)
-        {
-            lock (_lock)
-            {
-                return _counts.TryGetValue(duration, out var c) ? c : 0;
-            }
-        }
-
-        public void Release(TimeSpan duration)
-        {
-            TaskCompletionSource? toRelease = null;
-            lock (_lock)
-            {
-                var index = _waiters.FindIndex(w => w.Duration == duration && !w.Tcs.Task.IsCompleted);
-                if (index >= 0)
-                {
-                    toRelease = _waiters[index].Tcs;
-                    _waiters.RemoveAt(index);
-                }
-            }
-            toRelease?.TrySetResult();
-        }
-
-        public Task WaitForRequestAsync(TimeSpan duration, int count = 1)
-        {
-            lock (_lock)
-            {
-                var current = _counts.TryGetValue(duration, out var c) ? c : 0;
-                if (current >= count)
-                {
-                    return Task.CompletedTask;
-                }
-                var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                _requestWaiters.Add((duration, count, tcs));
-                return tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            }
-        }
-    }
-
-    private sealed class BlockingStream : Stream
-    {
-        private readonly object _lock = new();
-        private readonly List<byte> _buffer = [];
-        private bool _eof;
-        private TaskCompletionSource<bool>? _signal;
-
-        public override bool CanRead => true;
-        public override bool CanSeek => false;
-        public override bool CanWrite => false;
-        public override long Length => throw new NotSupportedException();
-        public override long Position
-        {
-            get => throw new NotSupportedException();
-            set => throw new NotSupportedException();
-        }
-
-        public void Enqueue(string text)
-        {
-            lock (_lock)
-            {
-                _buffer.AddRange(Encoding.UTF8.GetBytes(text));
-                var signal = _signal;
-                _signal = null;
-                signal?.TrySetResult(true);
-            }
-        }
-
-        public void Complete()
-        {
-            lock (_lock)
-            {
-                _eof = true;
-                var signal = _signal;
-                _signal = null;
-                signal?.TrySetResult(true);
-            }
-        }
-
-        public override async ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken cancellationToken = default)
-        {
-            while (true)
-            {
-                Task waitTask;
-                lock (_lock)
-                {
-                    if (_buffer.Count > 0)
-                    {
-                        var count = Math.Min(destination.Length, _buffer.Count);
-                        var span = destination.Span;
-                        for (var i = 0; i < count; i++)
-                        {
-                            span[i] = _buffer[i];
-                        }
-                        _buffer.RemoveRange(0, count);
-                        return count;
-                    }
-                    if (_eof)
-                    {
-                        return 0;
-                    }
-                    if (_signal is null)
-                    {
-                        _signal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    }
-                    waitTask = _signal.Task;
-                }
-                await waitTask.WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-        }
-
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
-
-        public override int Read(byte[] buffer, int offset, int count) =>
-            ReadAsync(buffer.AsMemory(offset, count), CancellationToken.None).AsTask().GetAwaiter().GetResult();
-
-        public override void Flush()
-        {
-        }
-
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-
-        public override void SetLength(long value) => throw new NotSupportedException();
-
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing)
-            {
-                Complete();
-            }
-            base.Dispose(disposing);
-        }
-    }
-
-    private sealed class Harness : IDisposable
-    {
-        public long NowMs = T0.ToUnixTimeMilliseconds();
-        public InMemoryStateStore StateStore = new();
-        public InMemorySyncConfigStore ConfigStore = new();
-        public FakeHandler Handler = new();
-        public ManualDelay Delay = new();
-        public TimerStore Store;
-        public SyncService Service;
-        public SyncConfig Config;
-
-        public Harness(
-            SyncConfig? config = null,
-            TimeSpan? debounceDelay = null,
-            TimeSpan? pollInterval = null,
-            TimeSpan? livenessTimeout = null,
-            TimeSpan? reconnectDelay = null)
-        {
-            Store = new TimerStore(StateStore, () => DateTimeOffset.FromUnixTimeMilliseconds(NowMs));
-            Config = config ?? Config();
-            Service = new SyncService(
-                Store,
-                Config,
-                ConfigStore,
-                Handler,
-                () => DateTimeOffset.FromUnixTimeMilliseconds(NowMs),
-                debounceDelay: debounceDelay ?? Debounce,
-                pollInterval: pollInterval ?? Poll,
-                streamLivenessTimeout: livenessTimeout ?? Liveness,
-                streamReconnectDelays: [reconnectDelay ?? Reconnect],
-                delay: Delay.Delay);
-        }
-
-        public void Dispose() => Service.Dispose();
-    }
-
-    private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 3000)
-    {
-        var deadline = Environment.TickCount64 + timeoutMs;
-        while (!condition())
-        {
-            if (Environment.TickCount64 > deadline)
-            {
-                throw new TimeoutException("Condition was not satisfied in time.");
-            }
-            await Task.Delay(1);
-        }
-    }
-
-    private static HttpResponseMessage StreamResponse(BlockingStream stream) =>
-        new(HttpStatusCode.OK)
-        {
-            Content = new StreamContent(stream),
-        };
+    private static readonly TimeSpan Debounce = Harness.LiveDebounce;
+    private static readonly TimeSpan Poll = Harness.LivePoll;
+    private static readonly TimeSpan Liveness = Harness.LiveLiveness;
+    private static readonly TimeSpan Reconnect = Harness.LiveReconnect;
 
     // MARK: - SSE transport
 
@@ -416,7 +21,7 @@ public class SyncUpgradeTests
     {
         var config = Config();
         config.LastRemoteUpdatedAt = 100;
-        using var h = new Harness(config);
+        using var h = Harness.Live(config);
         h.Config.SetBaseState(h.Store.State);
         BlockingStream? stream = null;
         var remoteAfterEvent = RemoteState("FromStream");
@@ -464,7 +69,7 @@ public class SyncUpgradeTests
     {
         var config = Config();
         config.LastRemoteUpdatedAt = 100;
-        using var h = new Harness(config);
+        using var h = Harness.Live(config);
         h.Config.SetBaseState(h.Store.State);
         BlockingStream? stream = null;
         var remoteAfterEvent = RemoteState("AfterPatch");
@@ -508,7 +113,7 @@ public class SyncUpgradeTests
     {
         var config = Config();
         config.LastRemoteUpdatedAt = 100;
-        using var h = new Harness(config);
+        using var h = Harness.Live(config);
         h.Handler.Responder = (request, _) =>
         {
             if (IsAuthSignUp(request)) return SignUpResponse();
@@ -545,7 +150,7 @@ public class SyncUpgradeTests
     {
         var config = Config();
         config.LastRemoteUpdatedAt = 100;
-        using var h = new Harness(config);
+        using var h = Harness.Live(config);
         h.Handler.Responder = (request, _) =>
         {
             if (IsAuthSignUp(request)) return SignUpResponse();
@@ -576,7 +181,7 @@ public class SyncUpgradeTests
     {
         var config = Config();
         config.LastRemoteUpdatedAt = 100;
-        using var h = new Harness(config);
+        using var h = Harness.Live(config);
         BlockingStream? stream = null;
         h.Handler.Responder = (request, _) =>
         {
@@ -622,7 +227,7 @@ public class SyncUpgradeTests
     {
         var config = Config();
         config.LastRemoteUpdatedAt = 100;
-        using var h = new Harness(config);
+        using var h = Harness.Live(config);
         h.Handler.Responder = (request, _) =>
         {
             if (IsAuthSignUp(request)) return SignUpResponse();
@@ -652,7 +257,7 @@ public class SyncUpgradeTests
     {
         var config = Config();
         config.LastRemoteUpdatedAt = 100;
-        using var h = new Harness(config);
+        using var h = Harness.Live(config);
         var refreshCount = 0;
         h.Handler.Responder = (request, _) =>
         {
@@ -693,7 +298,7 @@ public class SyncUpgradeTests
     {
         var config = Config();
         config.LastRemoteUpdatedAt = 100;
-        using var h = new Harness(config);
+        using var h = Harness.Live(config);
         var sseCount = 0;
         var refreshCount = 0;
         h.Handler.Responder = (request, _) =>
@@ -736,7 +341,7 @@ public class SyncUpgradeTests
     {
         var config = Config();
         config.LastRemoteUpdatedAt = 100;
-        using var h = new Harness(config);
+        using var h = Harness.Live(config);
         BlockingStream? stream = null;
         h.Handler.Responder = (request, _) =>
         {
@@ -785,7 +390,7 @@ public class SyncUpgradeTests
     {
         var config = Config();
         config.LastRemoteUpdatedAt = 100;
-        using var h = new Harness(config);
+        using var h = Harness.Live(config);
         h.Handler.Responder = (request, _) =>
         {
             if (IsAuthSignUp(request)) return SignUpResponse();
@@ -815,7 +420,7 @@ public class SyncUpgradeTests
     {
         var config = Config();
         config.LastRemoteUpdatedAt = 100;
-        using var h = new Harness(config);
+        using var h = Harness.Live(config);
         BlockingStream? stream = null;
         h.Handler.Responder = (request, _) =>
         {
@@ -857,7 +462,7 @@ public class SyncUpgradeTests
     [Fact]
     public async Task Pull_LocalWins_MergesHistoryAndPushesUnion()
     {
-        using var h = new Harness();
+        using var h = Harness.Live();
         h.NowMs += 1000;
         var dirtyAt = h.NowMs;
         var localEntry = Entry("aaaaaaaa-0000-0000-0000-000000000001", T0.AddSeconds(20), "Local");
@@ -902,7 +507,7 @@ public class SyncUpgradeTests
     [Fact]
     public async Task Pull_RemoteWins_CleanLocalExtras_MergesAndPushesRevision()
     {
-        using var h = new Harness();
+        using var h = Harness.Live();
         h.Config.SetBaseState(h.Store.State);
         var localEntry = Entry("aaaaaaaa-0000-0000-0000-000000000001", T0.AddSeconds(30), "Local");
         var remoteEntry = Entry("bbbbbbbb-0000-0000-0000-000000000002", T0.AddSeconds(5), "Remote");
@@ -958,7 +563,7 @@ public class SyncUpgradeTests
     [Fact]
     public async Task Pull_RemoteWins_SameFieldConflict_MergesNonConflictingFieldsAndPushesMergedRevision()
     {
-        using var h = new Harness();
+        using var h = Harness.Live();
         h.Config.SetBaseState(h.Store.State);
         var remoteState = JsonCodec.DeserializeState(JsonCodec.SerializeState(h.Store.State));
         h.NowMs += 1000;
@@ -997,7 +602,7 @@ public class SyncUpgradeTests
     [Fact]
     public async Task Pull_RemoteHistorySuperset_NoExtraPush()
     {
-        using var h = new Harness();
+        using var h = Harness.Live();
         h.Config.SetBaseState(h.Store.State);
         var sharedId = "aaaaaaaa-0000-0000-0000-000000000001";
         var remoteOnlyId = "bbbbbbbb-0000-0000-0000-000000000002";
@@ -1030,7 +635,7 @@ public class SyncUpgradeTests
     {
         var config = Config();
         config.LastRemoteUpdatedAt = 5000;
-        using var h = new Harness(config);
+        using var h = Harness.Live(config);
         h.NowMs += 1000;
         var dirtyAt = h.NowMs;
         var localEntry = Entry("aaaaaaaa-0000-0000-0000-000000000001", T0.AddSeconds(20), "Local");
@@ -1061,5 +666,61 @@ public class SyncUpgradeTests
         Assert.Equal(2, doc.RootElement.GetProperty("state").GetProperty("history").GetArrayLength());
         Assert.Equal(2, h.Store.State.History.Count);
         Assert.False(h.ConfigStore.Load().Dirty);
+    }
+
+    [Fact]
+    public async Task Pull_ClearHistory_PushesEmpty_AndRemoteDeviceAppliesClear()
+    {
+        var entryA = Entry("aaaaaaaa-0000-0000-0000-000000000001", T0.AddSeconds(10), "A");
+        var entryB = Entry("bbbbbbbb-0000-0000-0000-000000000002", T0.AddSeconds(20), "B");
+
+        using var deviceA = Harness.Live();
+        deviceA.Store.State.History.AddRange([entryA, entryB]);
+        var baseSnapshot = JsonCodec.DeserializeState(JsonCodec.SerializeState(deviceA.Store.State));
+        deviceA.Config.SetBaseState(baseSnapshot);
+        deviceA.Config.LastRemoteUpdatedAt = 5000;
+        deviceA.Store.ClearHistory(); // dirty; local history now empty
+
+        string? pushedBody = null;
+        deviceA.Handler.Responder = (request, body) =>
+        {
+            if (IsAuthSignUp(request)) return SignUpResponse();
+            if (IsDocGet(request)) return Json(HttpStatusCode.OK, RemoteJson(5000, baseSnapshot), "\"etag-a\"");
+            if (IsDocPut(request))
+            {
+                pushedBody = body;
+                return Json(HttpStatusCode.OK, "{}", "\"etag-clear\"");
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        };
+
+        await deviceA.Service.PullAsync();
+
+        Assert.Equal(SyncStatusKind.Synced, deviceA.Service.Status.Kind);
+        Assert.NotNull(pushedBody);
+        Assert.Empty(deviceA.Store.State.History);
+        using (var pushedDoc = JsonDocument.Parse(pushedBody!))
+        {
+            Assert.Equal(0, pushedDoc.RootElement.GetProperty("state").GetProperty("history").GetArrayLength());
+        }
+
+        // Second device has the old history as local+base, then pulls the pushed empty history.
+        var configB = Config();
+        configB.DeviceId = Guid.Parse("bbbbbbbb-1111-2222-3333-444444444444");
+        using var deviceB = Harness.Live(configB);
+        deviceB.Store.ApplyRemote(baseSnapshot, T0);
+        deviceB.Config.SetBaseState(baseSnapshot);
+        deviceB.Handler.Responder = (request, _) =>
+        {
+            if (IsAuthSignUp(request)) return SignUpResponse();
+            if (IsDocGet(request)) return Json(HttpStatusCode.OK, pushedBody!, "\"etag-clear\"");
+            return new HttpResponseMessage(HttpStatusCode.NotImplemented);
+        };
+
+        await deviceB.Service.PullAsync();
+
+        Assert.Equal(SyncStatusKind.Synced, deviceB.Service.Status.Kind);
+        Assert.Empty(deviceB.Store.State.History);
+        Assert.Equal(0, deviceB.Handler.Requests.Count(IsDocPutRecord));
     }
 }

@@ -19,6 +19,10 @@ public static class Ui
     public const string CautionKey = "SystemFillColorCautionBrush";
     public const string AttentionKey = "SystemFillColorAttentionBrush";
     public const string AccentFillKey = "AccentFillColorDefaultBrush";
+    public const string AccentFillSecondaryKey = "AccentFillColorSecondaryBrush";
+    public const string ControlStrokeKey = "ControlStrokeColorDefaultBrush";
+    public const string DisabledFillKey = "ControlFillColorDisabledBrush";
+    public const string DisabledTextKey = "TextFillColorDisabledBrush";
     public const string CardFillKey = "CardBackgroundFillColorDefaultBrush";
     public const string CardFillSecondaryKey = "CardBackgroundFillColorSecondaryBrush";
     public const string CardStrokeKey = "CardStrokeColorDefaultBrush";
@@ -98,6 +102,13 @@ public static class Ui
         return block;
     }
 
+    public enum ButtonEmphasis
+    {
+        Default,
+        Primary,
+        Danger,
+    }
+
     public static Button Button(string content, bool accent = false)
     {
         var button = new Button
@@ -105,18 +116,47 @@ public static class Ui
             Content = content,
             Padding = new Thickness(12, 5, 12, 5),
             MinWidth = 76,
+            BorderThickness = new Thickness(1),
         };
-        if (accent)
-        {
-            SetBrush(button, Control.BackgroundProperty, AccentFillKey, SystemColors.HighlightBrush);
-            SetBrush(button, Control.ForegroundProperty, AccentForegroundKey, SystemColors.HighlightTextBrush);
-        }
-        else
-        {
-            SetBrush(button, Control.BackgroundProperty, ControlFillKey, SystemColors.ControlBrush);
-            SetBrush(button, Control.ForegroundProperty, PrimaryKey, PrimaryFallback);
-        }
+        SetButtonEmphasis(button, accent ? ButtonEmphasis.Primary : ButtonEmphasis.Default, enabled: true);
         return button;
+    }
+
+    /// <summary>
+    /// Applies a consistent button look: enabled buttons use the theme fill/foreground for the
+    /// chosen emphasis; disabled buttons are dimmed with the theme disabled fill/foreground and an
+    /// outline so the actionable button is unmistakable at a glance.
+    /// </summary>
+    public static void SetButtonEmphasis(Button button, ButtonEmphasis emphasis, bool enabled)
+    {
+        button.IsEnabled = enabled;
+        if (!enabled)
+        {
+            button.Opacity = 0.5;
+            SetBrush(button, Control.BackgroundProperty, DisabledFillKey, SystemColors.ControlBrush);
+            SetBrush(button, Control.ForegroundProperty, DisabledTextKey, SecondaryFallback);
+            SetBrush(button, Control.BorderBrushProperty, ControlStrokeKey, StrokeFallback);
+            return;
+        }
+        button.Opacity = 1.0;
+        switch (emphasis)
+        {
+            case ButtonEmphasis.Primary:
+                SetBrush(button, Control.BackgroundProperty, AccentFillKey, AccentFallback);
+                SetBrush(button, Control.ForegroundProperty, AccentForegroundKey, SystemColors.HighlightTextBrush);
+                SetBrush(button, Control.BorderBrushProperty, AccentFillKey, AccentFallback);
+                break;
+            case ButtonEmphasis.Danger:
+                SetBrush(button, Control.BackgroundProperty, CriticalKey, CriticalFallback);
+                SetBrush(button, Control.ForegroundProperty, AccentForegroundKey, SystemColors.HighlightTextBrush);
+                SetBrush(button, Control.BorderBrushProperty, CriticalKey, CriticalFallback);
+                break;
+            default:
+                SetBrush(button, Control.BackgroundProperty, ControlFillKey, SystemColors.ControlBrush);
+                SetBrush(button, Control.ForegroundProperty, PrimaryKey, PrimaryFallback);
+                SetBrush(button, Control.BorderBrushProperty, ControlStrokeKey, StrokeFallback);
+                break;
+        }
     }
 
     public static TextBox TextBox(string? text = null, double minWidth = 160) =>

@@ -14,6 +14,9 @@ public sealed class TimersPage : UserControl
     private readonly StackPanel _cardsPanel = new() { Orientation = Orientation.Vertical };
     private readonly Button _startButton;
     private readonly Button _stopButton;
+    private readonly Border _statePill;
+    private readonly System.Windows.Shapes.Ellipse _stateDot;
+    private readonly TextBlock _stateLabel;
     private bool _refreshQueued;
     private bool _subscribed;
     private App App => App.Current;
@@ -61,6 +64,24 @@ public sealed class TimersPage : UserControl
         _stopButton = Ui.Button("Stop");
         _stopButton.MinWidth = 140;
         _stopButton.Click += (_, _) => App.Store.Stop();
+
+        _stateDot = new System.Windows.Shapes.Ellipse { Width = 8, Height = 8, VerticalAlignment = VerticalAlignment.Center };
+        _stateLabel = Ui.Text("Stopped", 13, bold: true, foregroundKey: Ui.SecondaryKey);
+        _stateLabel.Margin = new Thickness(6, 0, 0, 0);
+        var pillContent = Ui.Row(_stateDot, _stateLabel);
+        _statePill = new Border
+        {
+            CornerRadius = new CornerRadius(12),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(12, 5, 12, 5),
+            Margin = new Thickness(0, 0, 16, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = pillContent,
+        };
+        Ui.SetBackground(_statePill, Ui.CardFillSecondaryKey, SystemColors.ControlBrush);
+        Ui.SetBrush(_statePill, Border.BorderBrushProperty, Ui.ControlStrokeKey, Ui.StrokeFallback);
+
+        footer.Children.Add(_statePill);
         footer.Children.Add(_startButton);
         footer.Children.Add(_stopButton);
         Grid.SetRow(footer, 2);
@@ -165,8 +186,22 @@ public sealed class TimersPage : UserControl
 
     private void UpdateGlobalButtons()
     {
-        _startButton.IsEnabled = !App.Store.State.IsRunning;
-        _stopButton.IsEnabled = App.Store.State.IsRunning;
+        var running = App.Store.State.IsRunning;
+        Ui.SetButtonEmphasis(_startButton, Ui.ButtonEmphasis.Primary, enabled: !running);
+        Ui.SetButtonEmphasis(_stopButton, Ui.ButtonEmphasis.Danger, enabled: running);
+
+        _stateLabel.Text = running ? "Running" : "Stopped";
+        Ui.SetForeground(_stateLabel, running ? Ui.SuccessKey : Ui.SecondaryKey, running ? Ui.SuccessFallback : Ui.SecondaryFallback);
+        if (running)
+        {
+            Ui.SetBrush(_stateDot, System.Windows.Shapes.Shape.FillProperty, Ui.SuccessKey, Ui.SuccessFallback);
+            Ui.SetBrush(_statePill, Border.BorderBrushProperty, Ui.SuccessKey, Ui.SuccessFallback);
+        }
+        else
+        {
+            Ui.SetBrush(_stateDot, System.Windows.Shapes.Shape.FillProperty, Ui.SecondaryKey, Ui.SecondaryFallback);
+            Ui.SetBrush(_statePill, Border.BorderBrushProperty, Ui.ControlStrokeKey, Ui.StrokeFallback);
+        }
     }
 
     private void EditUnit(Guid id) => ShowEditor(id);

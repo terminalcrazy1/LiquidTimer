@@ -316,6 +316,9 @@ final class SyncManager: ObservableObject {
         persistConfig()
         invalidateAuth(clearRefresh: true)
         restartStream()
+        if enabled && isActive {
+            syncNow()
+        }
     }
 
     func setDatabaseUrl(_ raw: String) {
@@ -326,6 +329,9 @@ final class SyncManager: ObservableObject {
         invalidateAuth(clearRefresh: true)
         resetRemoteBookmarks()
         restartStream()
+        if enabled && isActive {
+            syncNow()
+        }
     }
 
     func setSyncCode(_ raw: String) {
@@ -335,6 +341,9 @@ final class SyncManager: ObservableObject {
         persistConfig()
         resetRemoteBookmarks()
         restartStream()
+        if enabled && isActive {
+            syncNow()
+        }
     }
 
     // MARK: - Public actions
@@ -836,10 +845,13 @@ final class SyncManager: ObservableObject {
         if remote.updatedAt <= lastRemoteUpdatedAt {
             // Already seen this revision. Push any pending local changes.
             if dirty {
-                if !isOwnEcho {
+                // With a known base the remote is unchanged, so push local state as-is
+                // (preserving local history deletions/clears). Without a base keep the union fallback.
+                if !isOwnEcho, lastSyncedState == nil {
                     let merged = Self.mergeHistory(
-                        primary: remote.state.history,
-                        secondary: store.state.history
+                        base: nil,
+                        local: store.state.history,
+                        remote: remote.state.history
                     )
                     applyLocalHistoryMerge(merged)
                 }
@@ -1034,9 +1046,10 @@ final class SyncManager: ObservableObject {
     // MARK: - Three-way state merge
 
     /// Deterministic three-way merge shared with desktop StateMerge.Merge.
-    /// History is the remote-primary union; units are resolved over base/local/remote by id
-    /// with field-wise conflict resolution (remote wins ties/new conflicts); scalars use the
-    /// same field pick. Runtime (global isRunning plus per-unit accumulatedSeconds/startedAt)
+    /// History is resolved three-way by entry id over base/remote/local (remote wins conflicts
+    /// and deletions, base-nil falls back to the remote-primary union); units are resolved over
+    /// base/local/remote by id with field-wise conflict resolution (remote wins ties/new
+    /// conflicts); scalars use the same field pick. Runtime (global isRunning plus per-unit accumulatedSeconds/startedAt)
     /// is applied coherently from the preferred side, and a stopped result never carries
     /// startedAt. Output ordering is deterministic and inputs are not mutated.
     nonisolated static func mergeStates(
@@ -1094,7 +1107,11 @@ final class SyncManager: ObservableObject {
         let hasBase = base != nil
         return AppState(
             units: units,
-            history: mergeHistory(primary: remote.history, secondary: local.history),
+            history: mergeHistory(
+                base: base?.history,
+                local: local.history,
+                remote: remote.history
+            ),
             isRunning: isRunning,
             soundEnabled: pickField(
                 hasBase: hasBase,
@@ -1280,26 +1297,56 @@ final class SyncManager: ObservableObject {
         return ordered
     }
 
-    /// Deterministic entry-id union matching the desktop C# algorithm:
-    /// primary copy wins on duplicate ids, sort ascending by periodEnd (ms) then id,
-    /// keep the newest `limit` entries.
+    /// Deterministic three-way history merge matching the desktop C# algorithm:
+    /// entries are resolved over base/remote/local by lowercase id (remote wins conflicts and
+    /// deletions; base nil falls back to the remote-primary union), sort ascending by
+    /// periodEnd (ms) then id, keep the newest `limit` entries.
     nonisolated static func mergeHistory(
-        primary: [HistoryEntry],
-        secondary: [HistoryEntry],
+        base: [HistoryEntry]?,
+        local: [HistoryEntry],
+        remote: [HistoryEntry],
         limit: Int = 1000
     ) -> [HistoryEntry] {
-        var seen = Set<String>()
-        var merged: [HistoryEntry] = []
-        merged.reserveCapacity(primary.count + secondary.count)
-        for entry in primary {
-            let key = entry.id.uuidString.lowercased()
-            if seen.insert(key).inserted {
-                merged.append(entry)
+        func mapById(_ entries: [HistoryEntry]?) -> [String: HistoryEntry] {
+            var map: [String: HistoryEntry] = [:]
+            for entry in entries ?? [] {
+                let key = entry.id.uuidString.lowercased()
+                if map[key] == nil {
+                    map[key] = entry
+                }
             }
+            return map
         }
-        for entry in secondary {
-            let key = entry.id.uuidString.lowercased()
-            if seen.insert(key).inserted {
+
+        let baseMap = mapById(base)
+        let localMap = mapById(local)
+        let remoteMap = mapById(remote)
+        var keys = Set<String>()
+        keys.formUnion(baseMap.keys)
+        keys.formUnion(localMap.keys)
+        keys.formUnion(remoteMap.keys)
+
+        func resolveEntry(
+            base: HistoryEntry?,
+            local: HistoryEntry?,
+            remote: HistoryEntry?
+        ) -> HistoryEntry? {
+            if local == remote { return local }
+            if remote == base { return local }
+            if local == base { return remote }
+            if local == nil { return remote }
+            if remote == nil { return nil }
+            return remote
+        }
+
+        var merged: [HistoryEntry] = []
+        merged.reserveCapacity(keys.count)
+        for key in keys {
+            if let entry = resolveEntry(
+                base: baseMap[key],
+                local: localMap[key],
+                remote: remoteMap[key]
+            ) {
                 merged.append(entry)
             }
         }

@@ -2,8 +2,9 @@ namespace LiquidTimer.Core;
 
 /// <summary>
 /// Deterministic three-way state merge shared with iOS SyncManager.mergeStates.
-/// History is the remote-primary union of both histories; units are resolved by id over
-/// base/local/remote with field-wise conflict resolution (remote wins ties/new conflicts);
+/// History is resolved three-way by entry id over base/remote/local (remote wins conflicts
+/// and deletions, base-nil falls back to the remote-primary union); units are resolved by id
+/// over base/local/remote with field-wise conflict resolution (remote wins ties/new conflicts);
 /// scalars use the same field pick. Runtime (global isRunning plus per-unit accumulated
 /// seconds/startedAt) is applied coherently from the preferred side, and a stopped result
 /// never carries startedAt. Output ordering is deterministic and inputs are not mutated.
@@ -75,7 +76,7 @@ public static class StateMerge
         return new AppState
         {
             Units = OrderUnits(baseState, local, remote, resolved),
-            History = HistoryMerge.Merge(remote.History, local.History),
+            History = HistoryMerge.Merge(baseState?.History, remote.History, local.History),
             IsRunning = isRunning,
             SoundEnabled = Pick(hasBase, baseState?.SoundEnabled ?? true, local.SoundEnabled, remote.SoundEnabled),
             HasSeeded = Pick(hasBase, baseState?.HasSeeded ?? false, local.HasSeeded, remote.HasSeeded),
