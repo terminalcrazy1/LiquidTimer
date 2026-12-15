@@ -1,0 +1,164 @@
+using LiquidTimer.Core;
+using Xunit;
+
+namespace LiquidTimer.Core.Tests;
+
+public class StateMergeTests
+{
+    private static readonly DateTimeOffset T0 = DateTimeOffset.Parse("2026-12-14T09:00:00Z");
+
+    private const string IdA = "aaaaaaaa-0000-0000-0000-000000000001";
+    private const string IdB = "bbbbbbbb-0000-0000-0000-000000000002";
+    private const string IdC = "cccccccc-0000-0000-0000-000000000003";
+    private const string IdD = "dddddddd-0000-0000-0000-000000000004";
+    private const string IdLow = "11111111-0000-0000-0000-000000000006";
+    private const string IdShared = "eeeeeeee-0000-0000-0000-000000000005";
+
+    private static TimerUnit Unit(
+        string id,
+        string name = "Unit",
+        bool isEnabled = false,
+        double targetSeconds = 100) => new()
+    {
+        Id = Guid.Parse(id),
+        Name = name,
+        Kind = TimerKind.StandaloneUp,
+        TargetSeconds = targetSeconds,
+        AccumulatedSeconds = 0,
+        StartedAt = null,
+        CycleStart = T0,
+        ResetRule = ResetRule.None(),
+        AlarmFired = false,
+        IsEnabled = isEnabled,
+        PairID = null,
+    };
+
+    private static AppState State(
+        IEnumerable<TimerUnit>? units = null,
+        IEnumerable<HistoryEntry>? history = null,
+        bool isRunning = false,
+        bool soundEnabled = true,
+        bool hasSeeded = true) => new()
+    {
+        Units = units?.ToList() ?? [],
+        History = history?.ToList() ?? [],
+        IsRunning = isRunning,
+        SoundEnabled = soundEnabled,
+        HasSeeded = hasSeeded,
+    };
+
+    private static HistoryEntry Entry(string id, DateTimeOffset end, string name = "unit") => new()
+    {
+        Id = Guid.Parse(id),
+        UnitID = Guid.Parse("11111111-1111-1111-1111-111111111111"),
+        UnitName = name,
+        ResetType = ResetType.Manual,
+        PeriodStart = end.AddMinutes(-1),
+        PeriodEnd = end,
+        FinalElapsed = 10,
+        FinalRemaining = 0,
+    };
+
+    [Fact]
+    public void Merge_DifferentTimers_BothPreserved()
+    {
+        var baseState = State([Unit(IdA, "Base")]);
+        var local = State([Unit(IdA, "Base"), Unit(IdB, "Local")]);
+        var remote = State([Unit(IdA, "Base"), Unit(IdC, "Remote")]);
+
+        var merged = StateMerge.Merge(baseState, local, remote);
+
+        Assert.Equal(["Base", "Local", "Remote"], merged.Units.Select(u => u.Name).ToArray());
+        Assert.Equal(
+            [Guid.Parse(IdA), Guid.Parse(IdB), Guid.Parse(IdC)],
+            merged.Units.Select(u => u.Id).ToArray());
+    }
+
+    [Fact]
+    public void Merge_FieldLevel_RemoteWinsConflicts_LocalWinsNonConflictingChanges()
+    {
+        var baseUnit = Unit(IdA, "Old", isEnabled: false, targetSeconds: 100);
+        var localUnit = Unit(IdA, "Old", isEnabled: true, targetSeconds: 100);
+        var remoteUnit = Unit(IdA, "New", isEnabled: false, targetSeconds: 200);
+
+        var merged = StateMerge.Merge(State([baseUnit]), State([localUnit]), State([remoteUnit]));
+
+        var unit = Assert.Single(merged.Units);
+        Assert.Equal("New", unit.Name); // remote changed, local unchanged
+        Assert.True(unit.IsEnabled); // local changed, remote unchanged
+        Assert.Equal(200, unit.TargetSeconds); // both changed differently -> remote wins
+    }
+
+    [Fact]
+    public void Merge_RemoteDeletion_WinsOverLocalEdit()
+    {
+        var baseState = State([Unit(IdA, "Deleted"), Unit(IdB, "Kept")]);
+        var local = State([Unit(IdA, "Edited", isEnabled: true), Unit(IdB, "Kept")]);
+        var remote = State([Unit(IdB, "Kept")]);
+
+        var merged = StateMerge.Merge(baseState, local, remote);
+
+        var unit = Assert.Single(merged.Units);
+        Assert.Equal(Guid.Parse(IdB), unit.Id);
+        Assert.Equal("Kept", unit.Name);
+    }
+
+    [Fact]
+    public void Merge_History_RemotePrimaryUnion_SortedAndDeduped()
+    {
+        var local = State(history:
+        [
+            Entry(IdA, T0.AddSeconds(20), "Local A"),
+            Entry(IdShared, T0.AddSeconds(10), "Local Shared"),
+        ]);
+        var remote = State(history:
+        [
+            Entry(IdShared, T0.AddSeconds(10), "Remote Shared"),
+            Entry(IdB, T0.AddSeconds(5), "Remote B"),
+        ]);
+
+        var merged = StateMerge.Merge(null, local, remote);
+
+        Assert.Equal(
+            [IdB, IdShared, IdA],
+            merged.History.Select(e => e.Id.ToString("D").ToLowerInvariant()).ToArray());
+        Assert.Equal("Remote Shared", merged.History.Single(e => e.Id == Guid.Parse(IdShared)).UnitName);
+        Assert.Equal(2, local.History.Count);
+        Assert.Equal(2, remote.History.Count);
+    }
+
+    [Fact]
+    public void Merge_Scalars_ThreeWayFieldPick()
+    {
+        var baseState = State(isRunning: false, soundEnabled: true, hasSeeded: true);
+        var local = State(isRunning: true, soundEnabled: false, hasSeeded: true);
+        var remote = State(isRunning: true, soundEnabled: true, hasSeeded: false);
+
+        var merged = StateMerge.Merge(baseState, local, remote);
+
+        Assert.True(merged.IsRunning); // both changed same -> kept
+        Assert.False(merged.SoundEnabled); // local changed, remote == base -> local wins
+        Assert.False(merged.HasSeeded); // remote changed, local == base -> remote wins
+    }
+
+    [Fact]
+    public void Merge_Order_BaseOrderThenNewIdsSortedLowercase()
+    {
+        var baseState = State([Unit(IdC, "C"), Unit(IdA, "A")]);
+        var local = State(
+        [
+            Unit(IdA, "A"),
+            Unit(IdC, "C"),
+            Unit(IdD, "Local New"),
+            Unit(IdLow, "Local Low"),
+        ]);
+        var remote = State([Unit(IdA, "A"), Unit(IdB, "Remote New")]);
+
+        // Base C was deleted remotely while local left it unchanged -> deleted.
+        var merged = StateMerge.Merge(baseState, local, remote);
+
+        Assert.Equal(
+            ["A", "Local Low", "Remote New", "Local New"],
+            merged.Units.Select(u => u.Name).ToArray());
+    }
+}

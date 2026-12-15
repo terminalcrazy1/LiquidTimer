@@ -67,7 +67,7 @@ public class SyncUpgradeTests
     {
         return JsonCodec.SerializeEnvelope(new SyncEnvelope
         {
-            Schema = 1,
+            Schema = 2,
             UpdatedAt = updatedAt,
             ChangedAt = changedAt,
             DeviceId = deviceId ?? Guid.Parse("99999999-9999-9999-9999-999999999999"),
@@ -417,6 +417,7 @@ public class SyncUpgradeTests
         var config = Config();
         config.LastRemoteUpdatedAt = 100;
         using var h = new Harness(config);
+        h.Config.SetBaseState(h.Store.State);
         BlockingStream? stream = null;
         var remoteAfterEvent = RemoteState("FromStream");
         h.Handler.Responder = (request, _) =>
@@ -464,6 +465,7 @@ public class SyncUpgradeTests
         var config = Config();
         config.LastRemoteUpdatedAt = 100;
         using var h = new Harness(config);
+        h.Config.SetBaseState(h.Store.State);
         BlockingStream? stream = null;
         var remoteAfterEvent = RemoteState("AfterPatch");
         h.Handler.Responder = (request, _) =>
@@ -901,6 +903,7 @@ public class SyncUpgradeTests
     public async Task Pull_RemoteWins_CleanLocalExtras_MergesAndPushesRevision()
     {
         using var h = new Harness();
+        h.Config.SetBaseState(h.Store.State);
         var localEntry = Entry("aaaaaaaa-0000-0000-0000-000000000001", T0.AddSeconds(30), "Local");
         var remoteEntry = Entry("bbbbbbbb-0000-0000-0000-000000000002", T0.AddSeconds(5), "Remote");
         h.Store.State.History.Add(localEntry);
@@ -953,17 +956,19 @@ public class SyncUpgradeTests
     }
 
     [Fact]
-    public async Task Pull_RemoteWins_DirtyLocalExtras_ClearsDirtyAndPushesMergedRevision()
+    public async Task Pull_RemoteWins_SameFieldConflict_MergesNonConflictingFieldsAndPushesMergedRevision()
     {
         using var h = new Harness();
+        h.Config.SetBaseState(h.Store.State);
+        var remoteState = JsonCodec.DeserializeState(JsonCodec.SerializeState(h.Store.State));
         h.NowMs += 1000;
         var dirtyAt = h.NowMs;
         var localEntry = Entry("aaaaaaaa-0000-0000-0000-000000000001", T0.AddSeconds(30), "Local");
         var remoteEntry = Entry("bbbbbbbb-0000-0000-0000-000000000002", T0.AddSeconds(5), "Remote");
         h.Store.State.History.Add(localEntry);
-        h.Store.SetEnabled(h.Store.State.Units[0].Id, true); // dirty at dirtyAt
+        h.Store.SetEnabled(h.Store.State.Units[0].Id, true); // non-conflicting local edit, dirty at dirtyAt
 
-        var remoteState = RemoteState("Remote Later");
+        remoteState.Units[0].Name = "Remote Later"; // same-field conflict from base -> remote wins
         remoteState.History.Add(remoteEntry);
         h.Handler.Responder = (request, _) =>
         {
@@ -980,6 +985,7 @@ public class SyncUpgradeTests
 
         Assert.Equal(SyncStatusKind.Synced, h.Service.Status.Kind);
         Assert.Equal("Remote Later", h.Store.State.Units[0].Name);
+        Assert.True(h.Store.State.Units[0].IsEnabled);
         Assert.False(h.ConfigStore.Load().Dirty);
         var put = h.Handler.Requests.Single(IsDocPutRecord);
         using var doc = JsonDocument.Parse(put.Body);
@@ -992,6 +998,7 @@ public class SyncUpgradeTests
     public async Task Pull_RemoteHistorySuperset_NoExtraPush()
     {
         using var h = new Harness();
+        h.Config.SetBaseState(h.Store.State);
         var sharedId = "aaaaaaaa-0000-0000-0000-000000000001";
         var remoteOnlyId = "bbbbbbbb-0000-0000-0000-000000000002";
         h.Store.State.History.Add(Entry(sharedId, T0.AddSeconds(10), "Local Copy"));

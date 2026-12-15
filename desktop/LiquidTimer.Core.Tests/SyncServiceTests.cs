@@ -64,7 +64,7 @@ public class SyncServiceTests
 
     private static HttpResponseMessage SignUpResponse() => Json(HttpStatusCode.OK, SignUpBody);
 
-    private static string RemoteJson(long updatedAt, AppState state, int schema = 1, Guid? deviceId = null, long? changedAt = null)
+    private static string RemoteJson(long updatedAt, AppState state, int schema = 2, Guid? deviceId = null, long? changedAt = null)
     {
         return JsonCodec.SerializeEnvelope(new SyncEnvelope
         {
@@ -176,7 +176,7 @@ public class SyncServiceTests
 
         using var doc = JsonDocument.Parse(put.Body);
         var root = doc.RootElement;
-        Assert.Equal(1, root.GetProperty("schema").GetInt32());
+        Assert.Equal(2, root.GetProperty("schema").GetInt32());
         Assert.Equal(T0.ToUnixTimeMilliseconds(), root.GetProperty("updatedAt").GetInt64());
         Assert.Equal(0, root.GetProperty("changedAt").GetInt64());
         Assert.Equal("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", root.GetProperty("deviceId").GetString());
@@ -211,7 +211,9 @@ public class SyncServiceTests
     [Fact]
     public async Task Pull_RemoteNewer_CleanLocal_AdoptsWithoutSavingOrPushing()
     {
+        // Base matches local clean state, so remote's replacement units are adopted.
         using var h = new Harness();
+        h.Config.SetBaseState(h.Store.State); // local clean state matches last synced base
         var saved = 0;
         h.Store.LocalSaved += () => saved++;
         var remoteState = RemoteState("Adopted");
@@ -404,7 +406,7 @@ public class SyncServiceTests
     }
 
     [Fact]
-    public async Task Pull_DirtyLocal_RemoteNewerThanDirtyAt_AdoptsRemote()
+    public async Task Pull_DirtyLocal_RemoteNewerThanDirtyAt_MergesRemoteAndPushesMerged()
     {
         using var h = new Harness();
         h.NowMs += 1000;
@@ -415,15 +417,25 @@ public class SyncServiceTests
         {
             if (IsAuthSignUp(request)) return SignUpResponse();
             if (IsDocGet(request)) return Json(HttpStatusCode.OK, RemoteJson(dirtyAt + 500, remoteState), "\"etag-win\"");
+            if (IsDocPut(request)) return Json(HttpStatusCode.OK, "{}", "\"etag-pushed\"");
             return new HttpResponseMessage(HttpStatusCode.NotImplemented);
         };
 
         await h.Service.PullAsync();
 
         Assert.Equal(SyncStatusKind.Synced, h.Service.Status.Kind);
-        Assert.Equal("Remote Wins", h.Store.State.Units[0].Name);
-        Assert.Equal(2, h.Handler.Requests.Count); // no PUT
-        Assert.Equal(dirtyAt + 500, h.ConfigStore.Load().LastRemoteUpdatedAt);
+        Assert.Equal(3, h.Handler.Requests.Count); // GET + conditional PUT merged
+        var put = h.Handler.Requests[2];
+        Assert.Equal("\"etag-win\"", put.Header("If-Match"));
+        var root = JsonDocument.Parse(put.Body).RootElement;
+        Assert.Equal(dirtyAt + 500, root.GetProperty("changedAt").GetInt64());
+        var pushedUnits = root.GetProperty("state").GetProperty("units").EnumerateArray()
+            .Select(u => u.GetProperty("name").GetString()).ToArray();
+        Assert.Contains("Remote Wins", pushedUnits);
+        Assert.Contains("Screen Time", pushedUnits);
+        Assert.Contains(h.Store.State.Units, u => u.Name == "Remote Wins");
+        Assert.Contains(h.Store.State.Units, u => u.Name == "Screen Time");
+        Assert.Equal(root.GetProperty("updatedAt").GetInt64(), h.ConfigStore.Load().LastRemoteUpdatedAt);
     }
 
     [Fact]
@@ -470,7 +482,7 @@ public class SyncServiceTests
     }
 
     [Fact]
-    public async Task Pull_412_RePullsAndAdoptsNewerRemote_WithoutSecondPut()
+    public async Task Pull_412_RePullsMergesNewerRemoteAndRetriesConditionalPut()
     {
         using var h = new Harness();
         h.NowMs += 1000;
@@ -492,8 +504,9 @@ public class SyncServiceTests
             if (IsDocPut(request))
             {
                 putCount++;
-                var response = Json(HttpStatusCode.PreconditionFailed, "{\"error\":\"conflict\"}");
-                return response;
+                return putCount == 1
+                    ? Json(HttpStatusCode.PreconditionFailed, "{\"error\":\"conflict\"}")
+                    : Json(HttpStatusCode.OK, "{}", "\"etag-3\"");
             }
             return new HttpResponseMessage(HttpStatusCode.NotImplemented);
         };
@@ -502,11 +515,19 @@ public class SyncServiceTests
 
         Assert.Equal(SyncStatusKind.Synced, h.Service.Status.Kind);
         Assert.Equal(2, getCount);
-        Assert.Equal(1, putCount);
-        Assert.Equal("\"etag-1\"", h.Handler.Requests.First(r => r.Method == "PUT").Header("If-Match"));
-        Assert.Equal("Remote2", h.Store.State.Units[0].Name);
-        Assert.Equal(remoteNewer, h.ConfigStore.Load().LastRemoteUpdatedAt);
-        Assert.Equal("\"etag-2\"", h.ConfigStore.Load().LastRemoteETag);
+        Assert.Equal(2, putCount);
+        var puts = h.Handler.Requests.Where(r => r.Method == "PUT").ToList();
+        Assert.Equal("\"etag-1\"", puts[0].Header("If-Match"));
+        Assert.Equal("\"etag-2\"", puts[1].Header("If-Match"));
+        using var doc = JsonDocument.Parse(puts[1].Body);
+        var root = doc.RootElement;
+        Assert.Equal(remoteNewer, root.GetProperty("changedAt").GetInt64());
+        Assert.True(root.GetProperty("updatedAt").GetInt64() > remoteNewer);
+        Assert.Contains(h.Store.State.Units, u => u.Name == "Remote2");
+        Assert.Contains(h.Store.State.Units, u => u.Name == "Screen Time");
+        Assert.False(h.ConfigStore.Load().Dirty);
+        Assert.Equal("\"etag-3\"", h.ConfigStore.Load().LastRemoteETag);
+        Assert.Equal(root.GetProperty("updatedAt").GetInt64(), h.ConfigStore.Load().LastRemoteUpdatedAt);
     }
 
     [Fact]
@@ -632,6 +653,7 @@ public class SyncServiceTests
     {
         var config = Config(refreshToken: "old-refresh");
         using var h = new Harness(config);
+        h.Config.SetBaseState(h.Store.State);
         var refreshCount = 0;
         var getCount = 0;
         h.Handler.Responder = (request, _) =>
@@ -669,23 +691,63 @@ public class SyncServiceTests
         Assert.Equal("r3", h.ConfigStore.Load().RefreshToken);
     }
 
-    [Fact]
-    public async Task Pull_UnsupportedSchema_ReportsErrorWithoutApplyingOrPutting()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(3)]
+    public async Task Pull_UnsupportedSchema_ReportsErrorWithoutApplyingOrPutting(int schema)
     {
         using var h = new Harness();
         h.Handler.Responder = (request, _) =>
         {
             if (IsAuthSignUp(request)) return SignUpResponse();
-            if (IsDocGet(request)) return Json(HttpStatusCode.OK, RemoteJson(9000, RemoteState("Future"), schema: 2), "\"etag-s\"");
+            if (IsDocGet(request)) return Json(HttpStatusCode.OK, RemoteJson(9000, RemoteState("Future"), schema: schema), "\"etag-s\"");
             return new HttpResponseMessage(HttpStatusCode.NotImplemented);
         };
 
         await h.Service.PullAsync();
 
         Assert.Equal(SyncStatusKind.Error, h.Service.Status.Kind);
-        Assert.Contains("Unsupported sync schema 2", h.Service.Status.Message);
+        Assert.Contains($"Unsupported sync schema {schema}", h.Service.Status.Message);
         Assert.Equal("Screen Time", h.Store.State.Units[0].Name);
         Assert.Equal(2, h.Handler.Requests.Count); // signUp + GET only
+    }
+
+    [Fact]
+    public async Task Pull_LegacySchema1_CleanAdopt_PromotesToSchema2WithConditionalPut()
+    {
+        using var h = new Harness();
+        h.Config.SetBaseState(h.Store.State);
+        var remoteState = RemoteState("Legacy Adopted");
+        var remoteUpdatedAt = T0.ToUnixTimeMilliseconds() + 1000;
+        var remoteChangedAt = T0.ToUnixTimeMilliseconds() + 500;
+        h.Handler.Responder = (request, _) =>
+        {
+            if (IsAuthSignUp(request)) return SignUpResponse();
+            if (IsDocGet(request))
+            {
+                return Json(HttpStatusCode.OK, RemoteJson(remoteUpdatedAt, remoteState, schema: 1, changedAt: remoteChangedAt), "\"etag-legacy\"");
+            }
+            if (IsDocPut(request)) return Json(HttpStatusCode.OK, "{}", "\"etag-promoted\"");
+            return new HttpResponseMessage(HttpStatusCode.NotImplemented);
+        };
+
+        await h.Service.PullAsync();
+
+        Assert.Equal(SyncStatusKind.Synced, h.Service.Status.Kind);
+        Assert.Equal("Legacy Adopted", h.Store.State.Units[0].Name);
+        var put = h.Handler.Requests.Single(r => r.Method == "PUT");
+        Assert.Equal("\"etag-legacy\"", put.Header("If-Match"));
+        using var doc = JsonDocument.Parse(put.Body);
+        var root = doc.RootElement;
+        Assert.Equal(2, root.GetProperty("schema").GetInt32());
+        Assert.Equal(remoteChangedAt, root.GetProperty("changedAt").GetInt64());
+        var pushedUpdatedAt = root.GetProperty("updatedAt").GetInt64();
+        Assert.True(pushedUpdatedAt > remoteUpdatedAt);
+        Assert.Equal("Legacy Adopted", root.GetProperty("state").GetProperty("units")[0].GetProperty("name").GetString());
+        var saved = h.ConfigStore.Load();
+        Assert.False(saved.Dirty);
+        Assert.Equal(pushedUpdatedAt, saved.LastRemoteUpdatedAt);
+        Assert.Equal("\"etag-promoted\"", saved.LastRemoteETag);
     }
 
     [Fact]
@@ -766,7 +828,7 @@ public class SyncServiceTests
     }
 
     [Fact]
-    public async Task Pull_RemoteChangedAtLaterThanLocalDirtyAt_AdoptsRemote_EvenWithLowerUpdatedAt()
+    public async Task Pull_DirtyLocal_RemoteLaterChangedAt_UsesMaxChangedAtAndPushesMerged()
     {
         using var h = new Harness();
         h.NowMs += 1000;
@@ -781,106 +843,110 @@ public class SyncServiceTests
                 // Push revision 100 is a new remote revision (> lastRemote 0), while changedAt is later than local edit.
                 return Json(HttpStatusCode.OK, RemoteJson(100, RemoteState("Later Change"), changedAt: dirtyAt + 500), "\"etag-later\"");
             }
+            if (IsDocPut(request)) return Json(HttpStatusCode.OK, "{}", "\"etag-pushed\"");
             return new HttpResponseMessage(HttpStatusCode.NotImplemented);
         };
 
         await h.Service.PullAsync();
 
         Assert.Equal(SyncStatusKind.Synced, h.Service.Status.Kind);
-        Assert.Equal("Later Change", h.Store.State.Units[0].Name);
-        Assert.Equal(2, h.Handler.Requests.Count); // no PUT
+        Assert.Equal(3, h.Handler.Requests.Count); // GET + conditional PUT merged
+        var put = h.Handler.Requests.Single(r => r.Method == "PUT");
+        Assert.Equal("\"etag-later\"", put.Header("If-Match"));
+        using var doc = JsonDocument.Parse(put.Body);
+        var root = doc.RootElement;
+        Assert.Equal(dirtyAt + 500, root.GetProperty("changedAt").GetInt64());
+        Assert.True(root.GetProperty("updatedAt").GetInt64() > 100);
+        var pushedNames = root.GetProperty("state").GetProperty("units").EnumerateArray()
+            .Select(u => u.GetProperty("name").GetString()).ToArray();
+        Assert.Contains("Later Change", pushedNames);
+        Assert.Contains("Screen Time", pushedNames);
+        Assert.Contains(h.Store.State.Units, u => u.Name == "Later Change");
         var saved = h.ConfigStore.Load();
-        Assert.Equal(100, saved.LastRemoteUpdatedAt);
+        Assert.Equal(root.GetProperty("updatedAt").GetInt64(), saved.LastRemoteUpdatedAt);
         Assert.False(saved.Dirty);
         Assert.Equal(0, saved.DirtyAtMs);
     }
 
     [Fact]
-    public async Task Pull_TieChangedAt_LargerLowercaseDeviceIdWins_BothDirections()
+    public async Task Pull_SameFieldConflict_RemoteWins_BothDeviceOrders()
     {
         var deviceA = Guid.Parse("aaaaaaaa-0000-0000-0000-000000000001");
         var deviceB = Guid.Parse("bbbbbbbb-0000-0000-0000-000000000002");
 
-        // Local deviceId B > remote A at same changedAt -> local pushes and wins.
-        var configLocalB = Config();
-        configLocalB.DeviceId = deviceB;
-        using (var h = new Harness(configLocalB))
+        foreach (var (localDevice, remoteDevice) in new[] { (deviceB, deviceA), (deviceA, deviceB) })
         {
+            var config = Config();
+            config.DeviceId = localDevice;
+            using var h = new Harness(config);
+            var baseState = JsonCodec.DeserializeState(JsonCodec.SerializeState(h.Store.State));
+            h.Config.SetBaseState(baseState);
             h.NowMs += 1000;
             var dirtyAt = h.NowMs;
-            h.Store.SetEnabled(h.Store.State.Units[0].Id, true);
+            var unit = h.Store.State.Units[0];
+            h.Store.UpdateUnit(unit.Id, "Local Edit", unit.Kind, unit.TargetSeconds, unit.ResetRule);
+
+            var remoteState = JsonCodec.DeserializeState(JsonCodec.SerializeState(baseState));
+            remoteState.Units[0].Name = "Remote Edit";
             h.Handler.Responder = (request, _) =>
             {
                 if (IsAuthSignUp(request)) return SignUpResponse();
                 if (IsDocGet(request))
                 {
-                    return Json(HttpStatusCode.OK, RemoteJson(dirtyAt + 500, RemoteState("Tie A"), deviceId: deviceA, changedAt: dirtyAt), "\"etag-tie-a\"");
+                    return Json(HttpStatusCode.OK, RemoteJson(dirtyAt + 500, remoteState, deviceId: remoteDevice, changedAt: dirtyAt), "\"etag-remote\"");
                 }
-                if (IsDocPut(request)) return Json(HttpStatusCode.OK, "{}", "\"etag-tie-b\"");
+                if (IsDocPut(request)) return Json(HttpStatusCode.OK, "{}", "\"etag-local\"");
                 return new HttpResponseMessage(HttpStatusCode.NotImplemented);
             };
 
             await h.Service.PullAsync();
 
             Assert.Equal(SyncStatusKind.Synced, h.Service.Status.Kind);
-            Assert.Equal("Screen Time", h.Store.State.Units[0].Name);
+            Assert.Equal(3, h.Handler.Requests.Count);
             var put = h.Handler.Requests.Single(r => r.Method == "PUT");
-            Assert.Equal("\"etag-tie-a\"", put.Header("If-Match"));
+            Assert.Equal("\"etag-remote\"", put.Header("If-Match"));
             using var doc = JsonDocument.Parse(put.Body);
             Assert.Equal(dirtyAt, doc.RootElement.GetProperty("changedAt").GetInt64());
-        }
-
-        // Local deviceId A < remote B at same changedAt -> remote tuple strictly greater, adopts.
-        var configLocalA = Config();
-        configLocalA.DeviceId = deviceA;
-        using (var h = new Harness(configLocalA))
-        {
-            h.NowMs += 1000;
-            var dirtyAt = h.NowMs;
-            h.Store.SetEnabled(h.Store.State.Units[0].Id, true);
-            h.Handler.Responder = (request, _) =>
-            {
-                if (IsAuthSignUp(request)) return SignUpResponse();
-                if (IsDocGet(request))
-                {
-                    return Json(HttpStatusCode.OK, RemoteJson(dirtyAt + 500, RemoteState("Tie B"), deviceId: deviceB, changedAt: dirtyAt), "\"etag-tie-b\"");
-                }
-                return new HttpResponseMessage(HttpStatusCode.NotImplemented);
-            };
-
-            await h.Service.PullAsync();
-
-            Assert.Equal(SyncStatusKind.Synced, h.Service.Status.Kind);
-            Assert.Equal("Tie B", h.Store.State.Units[0].Name);
-            Assert.Equal(2, h.Handler.Requests.Count); // no PUT
+            Assert.Equal("Remote Edit", h.Store.State.Units[0].Name);
             Assert.False(h.ConfigStore.Load().Dirty);
         }
     }
 
     [Fact]
-    public async Task Pull_LegacyEnvelopeMissingChangedAt_FallsBackToUpdatedAt()
+    public async Task Pull_LegacyEnvelopeMissingChangedAt_MergesUsingUpdatedAtFallback()
     {
         using var h = new Harness();
         h.NowMs += 1000;
         var dirtyAt = h.NowMs;
         h.Store.SetEnabled(h.Store.State.Units[0].Id, true);
         var remoteUpdatedAt = dirtyAt + 500;
-        var legacyJson = RemoteJson(remoteUpdatedAt, RemoteState("Legacy Wins"));
+        var legacyJson = RemoteJson(remoteUpdatedAt, RemoteState("Legacy Wins"), schema: 1);
         Assert.DoesNotContain("\"changedAt\"", legacyJson);
 
         h.Handler.Responder = (request, _) =>
         {
             if (IsAuthSignUp(request)) return SignUpResponse();
             if (IsDocGet(request)) return Json(HttpStatusCode.OK, legacyJson, "\"etag-legacy\"");
+            if (IsDocPut(request)) return Json(HttpStatusCode.OK, "{}", "\"etag-pushed\"");
             return new HttpResponseMessage(HttpStatusCode.NotImplemented);
         };
 
         await h.Service.PullAsync();
 
         Assert.Equal(SyncStatusKind.Synced, h.Service.Status.Kind);
-        Assert.Equal("Legacy Wins", h.Store.State.Units[0].Name);
-        Assert.Equal(2, h.Handler.Requests.Count); // no PUT
-        Assert.Equal(remoteUpdatedAt, h.ConfigStore.Load().LastRemoteUpdatedAt);
+        Assert.Equal(3, h.Handler.Requests.Count);
+        var put = h.Handler.Requests.Single(r => r.Method == "PUT");
+        Assert.Equal("\"etag-legacy\"", put.Header("If-Match"));
+        using var doc = JsonDocument.Parse(put.Body);
+        var root = doc.RootElement;
+        Assert.Equal(2, root.GetProperty("schema").GetInt32());
+        Assert.Equal(remoteUpdatedAt, root.GetProperty("changedAt").GetInt64());
+        var pushedNames = root.GetProperty("state").GetProperty("units").EnumerateArray()
+            .Select(u => u.GetProperty("name").GetString()).ToArray();
+        Assert.Contains("Legacy Wins", pushedNames);
+        Assert.Contains("Screen Time", pushedNames);
+        Assert.Equal(root.GetProperty("updatedAt").GetInt64(), h.ConfigStore.Load().LastRemoteUpdatedAt);
+        Assert.False(h.ConfigStore.Load().Dirty);
     }
 
     [Fact]

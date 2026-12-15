@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Shell;
 using System.Windows.Threading;
 using LiquidTimer.Desktop.Pages;
@@ -27,6 +28,11 @@ public sealed class MainWindow : Window
     {
         _app = App.Current;
         Title = "LiquidTimer";
+        var icon = new BitmapImage();
+        icon.BeginInit();
+        icon.UriSource = new Uri("pack://application:,,,/Assets/AppIcon.ico", UriKind.Absolute);
+        icon.EndInit();
+        Icon = icon;
         Width = 980;
         Height = 760;
         MinWidth = 720;

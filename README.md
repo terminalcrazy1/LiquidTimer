@@ -18,7 +18,7 @@ Both clients can sync timers and history through your own free Firebase project.
 - **Settings** — notification permission status with request/refresh actions, alarm sound toggle, and app info.
 - **Seeded data** — on first launch the app seeds a linked group with two countdowns: Screen Time (20h) and Violent / FPS (5h).
 
-The Windows desktop client has the same features: timer cards, linked groups, global Start / Stop, the timer editor, adjust dialog, history capped at 1000, settings, alarms, and the same seeded timers. It persists to `%LOCALAPPDATA%\LiquidTimer\state.json` and uses native Windows light/dark theming with a Mica backdrop.
+The Windows desktop client has the same features: timer cards, linked groups, global Start / Stop, the timer editor, adjust dialog, history capped at 1000, settings, alarms, and the same seeded timers. It persists to `%LOCALAPPDATA%\LiquidTimer\state.json` and uses native Windows light/dark theming with a Mica backdrop. Its app icon is a multi-size `AppIcon.ico` (7 sizes, 16 to 256 px) built from the iOS glass icon, embedded in the exe, the window, and the installer.
 
 ## Requirements
 
@@ -93,7 +93,17 @@ The installer is not code-signed, so Windows SmartScreen may warn the first time
 
 ## Sync
 
-Sync is optional and off by default. You supply a free Firebase project; the apps use its Realtime Database REST API with anonymous auth and a realtime SSE stream, falling back to polling only when the stream is not connected. Both apps need the same API key, database URL, and sync code. Local saves push almost right away, and history entries merge by id while timers, settings, and the running flag are whole-state latest-change-wins. Setup steps, the wire protocol, and limitations are in [docs/SYNC.md](docs/SYNC.md).
+Sync is optional and off by default. You supply a free Firebase project; the apps use its Realtime Database REST API with anonymous auth and a realtime SSE stream, falling back to polling only when the stream is not connected. Both apps need the same API key, database URL, and sync code.
+
+Every sync runs the same pull-merge-push cycle against a persisted base snapshot: the last state each app synced or adopted. Merges are three-way, over base, local, and remote:
+
+- Timer fields merge per field. If only one side changed a field, that change is kept. If both changed the same field, or local deleted a timer that the remote still has, the remote wins. A remote deletion wins.
+- History entries merge by `id` as a union, with remote copies winning duplicate ids.
+- Setting changes resolve per field the same way: a side that differs from base wins, and the remote breaks a tie.
+
+Both apps write schema `2` documents. They accept legacy schema `1` documents and promote them to `2`, and reject any other schema.
+
+Setup steps, the wire protocol, and limitations are in [docs/SYNC.md](docs/SYNC.md).
 
 ## Project layout
 
@@ -108,21 +118,29 @@ LiquidTimer/
 │   │   └── LiquidTimer.iss
 │   ├── LiquidTimer.Desktop.sln
 │   ├── LiquidTimer.Core/
+│   │   ├── HistoryMerge.cs
 │   │   ├── JsonCodec.cs
 │   │   ├── LiquidTimer.Core.csproj
 │   │   ├── Models.cs
+│   │   ├── SseParser.cs
+│   │   ├── StateMerge.cs
 │   │   ├── StateStorage.cs
 │   │   ├── SyncService.cs
 │   │   └── TimerStore.cs
 │   ├── LiquidTimer.Core.Tests/
+│   │   ├── HistoryMergeTests.cs
 │   │   ├── JsonParityTests.cs
 │   │   ├── LiquidTimer.Core.Tests.csproj
+│   │   ├── SseParserTests.cs
+│   │   ├── StateMergeTests.cs
 │   │   ├── SyncServiceTests.cs
+│   │   ├── SyncUpgradeTests.cs
 │   │   └── TimerStoreTests.cs
 │   └── LiquidTimer.Desktop/
 │       ├── App.xaml
 │       ├── App.xaml.cs
 │       ├── app.manifest
+│       ├── Assets/AppIcon.ico
 │       ├── Controls/TimerCard.cs
 │       ├── Dialogs/
 │       │   ├── AdjustDialog.cs
@@ -183,8 +201,8 @@ The job installs XcodeGen, runs `xcodegen generate`, builds the `LiquidTimer` sc
 
 Desktop:
 
-- `dotnet test desktop/LiquidTimer.Core.Tests/LiquidTimer.Core.Tests.csproj -c Release` — 98 tests pass.
-- `dotnet build desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj -c Release` — builds clean.
+- `dotnet test desktop/LiquidTimer.Core.Tests/LiquidTimer.Core.Tests.csproj -c Release` — 115 tests pass.
+- `dotnet build desktop/LiquidTimer.Desktop/LiquidTimer.Desktop.csproj -c Release` — builds clean with the embedded `AppIcon.ico`.
 - The Release executable was launched locally on Windows 11 and opened a window.
 - The self-contained publish and the Inno Setup installer were built locally. A silent install put the exe and `Assets/alarm.wav` in `%LOCALAPPDATA%\Programs\LiquidTimer`, added the Start Menu shortcut, and launched. A silent uninstall removed the install folder and shortcut and left `%LOCALAPPDATA%\LiquidTimer\state.json` in place.
 

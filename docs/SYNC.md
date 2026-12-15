@@ -4,7 +4,7 @@ LiquidTimer can sync timers and history between the iOS app and the Windows desk
 
 There is no backend server to run. You bring the Firebase project, and both apps bring the same API key, database URL, and sync code.
 
-Source: `Sources/LiquidTimer/Services/SyncManager.swift`, `desktop/LiquidTimer.Core/SyncService.cs`, `HistoryMerge.cs`, and `SseParser.cs`.
+Source: `Sources/LiquidTimer/Services/SyncManager.swift`, `desktop/LiquidTimer.Core/SyncService.cs`, `StateMerge.cs`, `HistoryMerge.cs`, and `SseParser.cs`.
 
 ## Firebase setup (Spark free plan)
 
@@ -14,18 +14,24 @@ The Spark plan is free and needs no billing account. It has usage quotas, so kee
 2. Create a Realtime Database. Copy the database URL it shows. It must be an `https://` URL; both apps reject anything else.
 3. Open Authentication, get started, and enable the Anonymous sign-in provider.
 4. Copy the Web API key from project settings.
-5. Set database rules so only signed-in clients can read and write:
+5. Set database rules so only signed-in clients can read and write, and enforce the current sync schema:
 
    ```json
    {
      "rules": {
-       ".read": "auth != null",
-       ".write": "auth != null"
+       "sync": {
+         "$code": {
+           ".read": "auth != null",
+           ".write": "auth != null && newData.child('schema').val() === 2"
+         }
+       }
      }
    }
    ```
 
-   This is a prototype rule. Any anonymous user who knows the project can reach the database, so the sync code is the only thing separating one timer set from another.
+   The `schema` check makes Firebase reject writes from out-of-date clients that still send schema `1`, so an old client cannot keep overwriting the document. If you set up rules before schema `2`, update them in the Firebase console to add this check.
+
+   These are prototype rules. Any anonymous user who knows the project can reach the database, so the sync code is the only thing separating one timer set from another.
 
 6. Enter the API key, database URL, and a sync code in Settings on iOS and in Settings on the desktop app. Use the same values on both. Either app can generate a sync code; copy it to the other.
 
@@ -63,7 +69,7 @@ The document body is an envelope:
 
 ```json
 {
-  "schema": 1,
+  "schema": 2,
   "updatedAt": 1765781400123,
   "changedAt": 1765781399450,
   "deviceId": "A1B2C3D4-...",
@@ -71,9 +77,9 @@ The document body is an envelope:
 }
 ```
 
-- `schema` is `1`. An unknown schema is an error.
+- `schema` is `2` for every push. Clients also accept legacy schema `1` documents and promote them to `2` with a conditional push. Any other value is rejected with `Unsupported sync schema <N>`. Older clients that only accept schema `1` reject schema `2` documents.
 - `updatedAt` is milliseconds since the Unix epoch. It is the revision of the push: a push never reuses an older value; it uses now, or the last known remote value plus one.
-- `changedAt` is milliseconds since the Unix epoch of when the local state last changed. A clean initial push with no local change sends `0`. Envelopes from older app versions have no `changedAt`; the app falls back to `updatedAt` for those.
+- `changedAt` is milliseconds since the Unix epoch of when the local state last changed. A clean initial push with no local change sends `0`. Envelopes from older app versions have no `changedAt`; the app falls back to `updatedAt` for those. `changedAt` is kept in the envelope but no longer decides conflicts.
 - `deviceId` is the app's own UUID, generated once per install. It lets the app recognize its own writes.
 - `state` is the whole `AppState`, identical in shape on both apps.
 
@@ -104,23 +110,28 @@ When the stream is not connected, the app falls back to a 10 second poll while s
 
 ## Sync algorithm
 
-Every sync runs the same cycle. Both apps do this:
+Every sync runs the same pull-merge-push cycle against a persisted base snapshot: the last state the app synced or adopted (`lastSyncedState` on iOS, `lastSyncedStateJson` on desktop). Both apps do this:
 
 1. `GET` the document with `X-Firebase-ETag: true`.
 2. If the document is missing or `null`, push the local state with no `If-Match`.
-3. If the remote `updatedAt` is at or below the last value seen, the app already handled that revision. It pushes pending local changes if any, otherwise reports `Synced`.
-4. If the remote `deviceId` is the app's own, it records the revision but never applies it. This handles an echo of the app's own write. If local changes are still pending, it pushes them.
-5. If the local state has no pending changes, the app adopts the remote state. History is merged by entry `id` before adopting.
-6. If the local state is dirty, it compares two tuples: remote `(changedAt, lowercase deviceId)` against local `(changedAt, lowercase deviceId)`. A higher `changedAt` wins. On equal `changedAt`, the lexicographically larger lowercase `deviceId` wins.
-7. If the remote tuple wins, the app adopts the remote state and merges local history into it. If local had extra entries, it pushes the merged revision without clearing newer local dirty state.
-8. Otherwise the local tuple wins. Remote history is merged into the local state before the app sends a conditional `PUT` with `If-Match: <etag>`. The dirty snapshot is preserved.
-9. On HTTP 412 the app re-pulls once and retries. A second 412 reports a conflict error. A raced remote-wins fetch re-pulls with a fresh snapshot, bounded to a small retry count.
+3. If the remote `schema` is neither `2` nor legacy `1`, fail with `Unsupported sync schema <N>`.
+4. If the remote `updatedAt` is at or below the last value seen, the app already handled that revision. If local changes are pending, it merges remote history into local (unless the remote write is its own echo) and pushes them conditionally. Otherwise it records the remote as the base snapshot, promotes a legacy schema `1` document to `2` with a conditional push, or reports `Synced`.
+5. If the remote `deviceId` is the app's own, it records the revision, ETag, and base snapshot but never applies or merges the payload. This handles an echo of the app's own write. Pending local changes are still pushed; a clean legacy document is promoted to schema `2`.
+6. Otherwise it merges base, local snapshot, and remote state. The local state and dirty metadata are snapshotted before the fetch, and a local save that races the fetch re-runs the cycle once with a fresh snapshot.
+7. If the local state is clean, the app adopts the merged state. If the merge differs from the remote state, or the remote was legacy schema `1`, it pushes the merged state conditionally with the remote `changedAt`.
+8. If the local state is dirty and the remote is newer, the app merges remote changes into local and pushes the merged state conditionally with `If-Match: <etag>`, using `max(local dirtyAt, remote changedAt)` as `changedAt`. There is no `changedAt`/`deviceId` winner race.
+9. On HTTP 412 the app re-pulls once and retries. A second 412 reports a conflict error.
 
-Timers, settings, and `isRunning` stay whole-state last-change-wins. History is a union by `HistoryEntry` `id`: duplicate entries keep the primary copy, entries sort by `periodEnd` ascending then `id` string ascending, and the result is capped to the newest 1000 (`HistoryLimit`). The schema does not change. An own echo or a remote already holding a superset does not trigger an extra push, so merges do not loop.
+### Three-way state merge
 
-### History merge
+The merge is deterministic and shared between iOS `SyncManager.mergeStates` and desktop `StateMerge.Merge`. Inputs are not mutated.
 
-History entries have lowercase UUID `id` values, so merging is deterministic across devices. Each entry appears once, even if both devices edited history at the same time.
+- **History:** union of remote and local entries by lowercase `id`. Remote entries win duplicate ids. Entries sort by `periodEnd` ascending, then lowercase `id` ascending, and the newest 1000 are kept (`HistoryLimit`).
+- **Timer units:** resolved by id over base, local, and remote. If only one side changed a field from base, that change is kept. If both sides changed the same field, or the field is new, remote wins. If local deleted the unit, remote's copy wins; if remote deleted it, the deletion wins.
+- **Scalars (`isRunning`, `soundEnabled`, `hasSeeded`):** the same field pick. A side that differs from base wins; if both differ, remote wins.
+- **Unit order:** when a base exists, units follow base order and units new since base sort by lowercase id. Without a base, local units keep their order, then remote-only units follow.
+
+An own echo or a remote already matching the merged state does not trigger an extra push, so merges do not loop.
 
 ### When sync runs
 
@@ -142,17 +153,18 @@ Synced `AppState` never carries sync settings. They live apart from it on each d
 | --- | --- | --- |
 | Sync settings | `UserDefaults` keys `enabled`, `apiKey`, `databaseUrl`, `syncCode` | `%LOCALAPPDATA%\LiquidTimer\sync.json` |
 | Refresh token and remote bookmarks | `UserDefaults` keys `refreshToken`, `deviceId`, `lastRemoteUpdatedAt`, `lastRemoteETag` | Same file, `refreshToken` / `deviceId` / `lastRemoteUpdatedAt` / `lastRemoteETag` fields |
+| Base snapshot for merge | `UserDefaults` key `lastSyncedState` | Same file, `lastSyncedStateJson` field |
 | Pending local changes | `UserDefaults` keys `dirty`, `dirtyAtMs` | Same file, `dirty` / `dirtyAtMs` fields |
 | Timer state | `Application Support/LiquidTimer/state.json` | `%LOCALAPPDATA%\LiquidTimer\state.json` |
 
-Each device keeps its own `deviceId`, refresh token, last remote `updatedAt`, last remote ETag, and pending dirty state. Dirty state survives restarts: it is restored on launch and cleared when a push commits or the app adopts a remote state.
+Each device keeps its own `deviceId`, refresh token, last remote `updatedAt`, last remote ETag, merged base snapshot, and pending dirty state. Dirty state survives restarts: it is restored on launch and cleared when a push commits against an unchanged dirty snapshot or the app adopts a remote state.
 
 ## Limitations
 
-- Timers, settings, and `isRunning` are whole-state last-change-wins. A push overwrites the other device's timers, settings, and running flag.
-- History entries are merged by `id`, so entries from concurrent edits are not dropped. Duplicate entries keep one copy and the merged list keeps the newest 1000.
-- The latest timer change wins: the device whose change has the later `changedAt` wins, with the larger lowercase `deviceId` breaking equal timestamps. A stale offline push cannot overwrite a newer change.
+- Concurrent edits to the same timer field or scalar resolve to the remote value. Edits to different fields survive, and edits to different timers survive.
+- History entries are merged by `id`, so entries from concurrent edits are not dropped. Remote copies win duplicate ids and the merged list keeps the newest 1000.
 - Dirty state persists across restarts, so an edit made while offline is pushed once the app syncs again.
 - The sync code is a shared secret. Anyone with the code, the database URL, and the API key can read and write the document.
 - Anonymous auth creates users, not accounts tied to a person. The database rules above allow any anonymous user; they do not grant ownership per user or per sync code.
+- The schema check in the rules blocks writes from clients that send anything other than schema `2`. Old clients still accept only schema `1`, so they fail on documents written by schema-2 clients until updated.
 - The Spark plan's free quotas apply to auth requests, bandwidth, and storage. This doc does not list current numbers; check Firebase's pricing page.

@@ -321,7 +321,7 @@ public sealed class AppState
 public sealed class SyncEnvelope
 {
     [JsonPropertyName("schema")]
-    public int Schema { get; set; } = 1;
+    public int Schema { get; set; } = 2;
 
     [JsonPropertyName("updatedAt")]
     public long UpdatedAt { get; set; }

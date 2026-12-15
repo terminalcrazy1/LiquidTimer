@@ -19,14 +19,17 @@ public sealed record SyncStatus(SyncStatusKind Kind, string Message);
 /// <summary>
 /// Firebase Realtime Database sync over its REST API with anonymous auth.
 /// Protocol matches the iOS SyncManager: doc {databaseUrl}/sync/{syncCode}.json?auth=idToken,
-/// envelope {schema,updatedAt,deviceId,state}. Last-writer-wins on whole AppState, with
-/// entry-id union merge for history. Desktop pushes promptly on local saves and listens
-/// to the RTDB SSE stream, falling back to polling only while the stream is unavailable.
+/// envelope {schema,updatedAt,changedAt,deviceId,state}. Three-way pull-merge-push against the
+/// persisted last-synced base state, with remote-primary entry-id union merge for history.
+/// Desktop pushes promptly on local saves and listens to the RTDB SSE stream, falling back
+/// to polling only while the stream is unavailable.
 /// </summary>
 public sealed class SyncService : IDisposable
 {
     private const string SignUpUrlBase = "https://identitytoolkit.googleapis.com/v1/accounts:signUp";
     private const string RefreshUrlBase = "https://securetoken.googleapis.com/v1/token";
+    private const int CurrentSchema = 2;
+    private const int LegacySchema = 1;
 
     private static readonly TimeSpan[] DefaultReconnectDelays =
     [
@@ -60,6 +63,7 @@ public sealed class SyncService : IDisposable
     private CancellationTokenSource? _streamCts;
     private Task? _streamTask;
     private string? _streamConfigSignature;
+    private string _baseConfigSignature = string.Empty;
     private bool _cycleRunning;
     private bool _cyclePending;
     private Task? _cycleTask;
@@ -101,6 +105,7 @@ public sealed class SyncService : IDisposable
         _dirty = config.Dirty;
         _dirtyAtMs = config.Dirty ? config.DirtyAtMs : 0;
         _knownEnabled = config.Enabled;
+        _baseConfigSignature = BaseConfigSignature();
         _status = new SyncStatus(config.Enabled ? SyncStatusKind.Idle : SyncStatusKind.Disabled, config.Enabled ? "Idle" : "Sync disabled");
         _store.LocalSaved += OnLocalSave;
     }
@@ -131,12 +136,22 @@ public sealed class SyncService : IDisposable
     private string ConfigSignature() =>
         $"{Config.ApiKey}\u0001{Config.DatabaseUrl}\u0001{Config.SyncCode}";
 
+    /// <summary>Sync-document identity: base state is cleared when database/code changes.</summary>
+    private string BaseConfigSignature() =>
+        $"{SyncConfig.NormalizeDatabaseUrl(Config.DatabaseUrl)}\u0001{SyncConfig.NormalizeSyncCode(Config.SyncCode)}";
+
     /// <summary>Call after UI edits Config. Persists and reacts to enable/disable.</summary>
     public void OnConfigChanged()
     {
         var nowEnabled = Config.Enabled;
         var wasEnabled = _knownEnabled;
         _knownEnabled = nowEnabled;
+        var baseSignature = BaseConfigSignature();
+        if (baseSignature != _baseConfigSignature)
+        {
+            _baseConfigSignature = baseSignature;
+            Config.SetBaseState(null);
+        }
         SaveConfig();
         if (!nowEnabled)
         {
@@ -761,6 +776,11 @@ public sealed class SyncService : IDisposable
 
     private async Task PullOnceCoreAsync(bool allowRetryOn412)
     {
+        // Snapshot local state and dirty metadata before the network fetch so a concurrent
+        // local save cannot be overwritten by an adopt/merge or have its dirty flag cleared.
+        var dirtyAtFetchStart = _dirty ? _dirtyAtMs : 0;
+        var wasDirtyAtFetchStart = _dirty;
+        var localAtFetchStart = _store.State;
         var remote = await GetRemoteAsync();
 
         if (remote is null)
@@ -780,7 +800,7 @@ public sealed class SyncService : IDisposable
         var env = remote.Value.Envelope;
         var etag = remote.Value.ETag;
 
-        if (env.Schema != 1)
+        if (env.Schema != LegacySchema && env.Schema != CurrentSchema)
         {
             throw new InvalidOperationException($"Unsupported sync schema {env.Schema}");
         }
@@ -801,7 +821,23 @@ public sealed class SyncService : IDisposable
             }
             else
             {
-                SetStatus(SyncStatusKind.Synced, "Synced");
+                if (Config.BaseState() is null)
+                {
+                    Config.SetBaseState(env.State);
+                    SaveConfig();
+                }
+                if (env.Schema == LegacySchema)
+                {
+                    var promotedEnvelope = BuildEnvelope(
+                        changedAt: env.ChangedAt ?? env.UpdatedAt,
+                        remoteUpdatedAt: env.UpdatedAt,
+                        state: _store.State);
+                    await ConditionalPutAsync(promotedEnvelope, etag ?? Config.LastRemoteETag, allowRetryOn412, snapshotDirtyAt: 0);
+                }
+                else
+                {
+                    SetStatus(SyncStatusKind.Synced, "Synced");
+                }
             }
             return;
         }
@@ -811,12 +847,21 @@ public sealed class SyncService : IDisposable
             // Newer echo of our own write (e.g. local bookmarks were lost): record, never apply/merge.
             Config.LastRemoteUpdatedAt = env.UpdatedAt;
             Config.LastRemoteETag = etag;
+            Config.SetBaseState(env.State);
             SaveConfig();
             if (_dirty)
             {
                 var pendingSnapshot = _dirtyAtMs;
                 var pendingEnvelope = BuildEnvelope(pendingSnapshot, env.UpdatedAt);
                 await ConditionalPutAsync(pendingEnvelope, etag ?? Config.LastRemoteETag, allowRetryOn412, pendingSnapshot);
+            }
+            else if (env.Schema == LegacySchema)
+            {
+                var promotedEnvelope = BuildEnvelope(
+                    changedAt: env.ChangedAt ?? env.UpdatedAt,
+                    remoteUpdatedAt: env.UpdatedAt,
+                    state: env.State);
+                await ConditionalPutAsync(promotedEnvelope, etag ?? Config.LastRemoteETag, allowRetryOn412, snapshotDirtyAt: 0);
             }
             else
             {
@@ -825,70 +870,78 @@ public sealed class SyncService : IDisposable
             return;
         }
 
-        var dirtySnapshot = _dirtyAtMs;
-        var isDirty = _dirty;
         var remoteChangedAt = env.ChangedAt ?? env.UpdatedAt;
 
-        if (!isDirty || CompareConflictTuple(remoteChangedAt, env.DeviceId, dirtySnapshot, Config.DeviceId) > 0)
+        // A local save raced the fetch: re-run once with a fresh snapshot, then fall back to
+        // the current local state so the retry stays bounded.
+        var currentDirtyAt = _dirty ? _dirtyAtMs : 0;
+        if (_dirty != wasDirtyAtFetchStart || currentDirtyAt != dirtyAtFetchStart)
         {
-            // Remote wins by (changedAt, deviceId) or local is clean -> adopt remote with history union,
-            // keeping remote copies on duplicate ids. Push merged revision only if local had extra entries.
-            var localHistory = _store.State.History;
-            var remoteHistory = env.State.History ?? [];
-            var mergedHistory = HistoryMerge.Merge(remoteHistory, localHistory);
-            var hasLocalExtras = HasExtras(localHistory, remoteHistory);
-            var mergedState = WithHistory(env.State, mergedHistory);
+            if (allowRetryOn412)
+            {
+                await PullOnceCoreAsync(allowRetryOn412: false);
+                return;
+            }
+            dirtyAtFetchStart = currentDirtyAt;
+            wasDirtyAtFetchStart = _dirty;
+            localAtFetchStart = _store.State;
+        }
 
+        var merged = StateMerge.Merge(Config.BaseState(), localAtFetchStart, env.State);
+
+        if (!wasDirtyAtFetchStart)
+        {
+            if (!StateMerge.StatesEqual(merged, env.State) || env.Schema == LegacySchema)
+            {
+                // Local is clean but contributed extras (or legacy promotion): defer base/bookmark
+                // updates until the push commits so a 412 re-pull merges against the old base.
+                if (!StateMerge.StatesEqual(_store.State, merged))
+                {
+                    _store.ApplyRemote(merged, _clock());
+                }
+                var mergedEnvelope = BuildEnvelope(
+                    changedAt: remoteChangedAt,
+                    remoteUpdatedAt: env.UpdatedAt,
+                    state: merged);
+                // Snapshot 0 preserves any newer local edit made during the push.
+                await ConditionalPutAsync(mergedEnvelope, etag, allowRetryOn412, snapshotDirtyAt: 0);
+                return;
+            }
+
+            // Local is clean and contributed nothing: adopt remote state.
             Config.LastRemoteUpdatedAt = env.UpdatedAt;
             Config.LastRemoteETag = etag;
-            if (_dirtyAtMs == dirtySnapshot)
+            Config.SetBaseState(merged);
+            if (_dirtyAtMs == dirtyAtFetchStart)
             {
                 ClearDirty();
             }
             SaveConfig();
-            _store.ApplyRemote(mergedState, _clock());
-
-            if (hasLocalExtras)
-            {
-                var mergedEnvelope = BuildEnvelope(
-                    changedAt: remoteChangedAt,
-                    remoteUpdatedAt: env.UpdatedAt,
-                    state: mergedState);
-                var putResult = await SendPutAsync(mergedEnvelope, ifMatch: etag);
-                if (putResult.StatusCode == HttpStatusCode.PreconditionFailed)
-                {
-                    if (allowRetryOn412)
-                    {
-                        await PullOnceCoreAsync(allowRetryOn412: false);
-                        return;
-                    }
-                    throw new InvalidOperationException("Sync conflict (HTTP 412) persisted after retry");
-                }
-                if (!putResult.Success)
-                {
-                    throw new InvalidOperationException($"HTTP {(int)putResult.StatusCode}: {putResult.Body}");
-                }
-                // Snapshot 0 preserves any newer local edit made during the push.
-                CommitPush(mergedEnvelope, putResult.ETag, snapshotDirtyAt: 0);
-                return;
-            }
-
+            _store.ApplyRemote(merged, _clock());
             SetStatus(SyncStatusKind.Synced, "Synced");
             return;
         }
 
-        // Local dirty and wins (or ties with larger deviceId) -> merge remote history into local,
-        // then conditional PUT must win or surface conflict. Suppressed apply keeps dirty/dirtyAt.
-        MergeLocalHistoryWithRemote(env.State.History);
-        var localEnvelope = BuildEnvelope(dirtySnapshot, env.UpdatedAt);
-        await ConditionalPutAsync(localEnvelope, etag, allowRetryOn412, dirtySnapshot);
+        // Local dirty and remote newer: always merge remote changes into local, then push the
+        // merged state conditionally (no changedAt/deviceId winner race).
+        var mergedChangedAt = Math.Max(dirtyAtFetchStart, remoteChangedAt);
+        if (!StateMerge.StatesEqual(_store.State, merged))
+        {
+            // Suppressed apply keeps dirty/dirtyAt until the push commits.
+            _store.ApplyRemote(merged, _clock());
+        }
+        var localEnvelope = BuildEnvelope(
+            changedAt: mergedChangedAt,
+            remoteUpdatedAt: env.UpdatedAt,
+            state: merged);
+        await ConditionalPutAsync(localEnvelope, etag, allowRetryOn412, dirtyAtFetchStart);
     }
 
     private void MergeLocalHistoryWithRemote(IReadOnlyList<HistoryEntry>? remoteHistory)
     {
         var localState = _store.State;
         var localHistory = localState.History ?? [];
-        var merged = HistoryMerge.Merge(localHistory, remoteHistory ?? []);
+        var merged = HistoryMerge.Merge(remoteHistory ?? [], localHistory);
         if (HistorySequenceEquals(localHistory, merged))
         {
             return;
@@ -914,32 +967,29 @@ public sealed class SyncService : IDisposable
         }
         for (var i = 0; i < a.Count; i++)
         {
-            if (a[i].Id != b[i].Id)
+            var left = a[i];
+            var right = b[i];
+            if (left is null || right is null)
+            {
+                if (!ReferenceEquals(left, right))
+                {
+                    return false;
+                }
+                continue;
+            }
+            if (left.Id != right.Id
+                || left.UnitID != right.UnitID
+                || !string.Equals(left.UnitName, right.UnitName, StringComparison.Ordinal)
+                || left.ResetType != right.ResetType
+                || left.PeriodStart != right.PeriodStart
+                || left.PeriodEnd != right.PeriodEnd
+                || left.FinalElapsed != right.FinalElapsed
+                || left.FinalRemaining != right.FinalRemaining)
             {
                 return false;
             }
         }
         return true;
-    }
-
-    private static bool HasExtras(IReadOnlyList<HistoryEntry> local, IReadOnlyList<HistoryEntry> remote)
-    {
-        var remoteIds = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var entry in remote)
-        {
-            if (entry is not null)
-            {
-                remoteIds.Add(HistoryMerge.EntryKey(entry));
-            }
-        }
-        foreach (var entry in local)
-        {
-            if (entry is not null && !remoteIds.Contains(HistoryMerge.EntryKey(entry)))
-            {
-                return true;
-            }
-        }
-        return false;
     }
 
     private async Task ConditionalPutAsync(
@@ -973,6 +1023,7 @@ public sealed class SyncService : IDisposable
         {
             Config.LastRemoteETag = etag;
         }
+        Config.SetBaseState(envelope.State);
         if (_dirtyAtMs == snapshotDirtyAt)
         {
             ClearDirty();
@@ -989,18 +1040,6 @@ public sealed class SyncService : IDisposable
         Config.DirtyAtMs = 0;
     }
 
-    private static int CompareConflictTuple(long changedAtA, Guid deviceIdA, long changedAtB, Guid deviceIdB)
-    {
-        var byChangedAt = changedAtA.CompareTo(changedAtB);
-        if (byChangedAt != 0)
-        {
-            return byChangedAt;
-        }
-        return string.CompareOrdinal(
-            deviceIdA.ToString("D").ToLowerInvariant(),
-            deviceIdB.ToString("D").ToLowerInvariant());
-    }
-
     private long NextUpdatedAt(long? remoteUpdatedAt = null)
     {
         var nowMs = NowMs();
@@ -1014,7 +1053,7 @@ public sealed class SyncService : IDisposable
 
     private SyncEnvelope BuildEnvelope(long changedAt, long? remoteUpdatedAt = null, AppState? state = null) => new()
     {
-        Schema = 1,
+        Schema = CurrentSchema,
         UpdatedAt = NextUpdatedAt(remoteUpdatedAt),
         ChangedAt = changedAt,
         DeviceId = Config.DeviceId,

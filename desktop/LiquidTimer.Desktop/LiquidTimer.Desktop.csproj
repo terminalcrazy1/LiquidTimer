@@ -7,6 +7,7 @@
     <RootNamespace>LiquidTimer.Desktop</RootNamespace>
     <AssemblyName>LiquidTimer.Desktop</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\AppIcon.ico</ApplicationIcon>
     <Platforms>AnyCPU;x64</Platforms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -15,6 +16,10 @@
 
   <ItemGroup>
     <ProjectReference Include="..\LiquidTimer.Core\LiquidTimer.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\AppIcon.ico" />
   </ItemGroup>
 
   <ItemGroup>

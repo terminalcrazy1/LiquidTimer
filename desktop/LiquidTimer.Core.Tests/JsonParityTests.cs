@@ -182,7 +182,7 @@ public class JsonParityTests
         };
         var json = JsonCodec.SerializeEnvelope(envelope);
         Assert.Equal(
-            "{\"schema\":1,\"updatedAt\":1700000000000,\"changedAt\":1699999999000,\"deviceId\":\"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE\",\"state\":{\"units\":[],\"history\":[],\"isRunning\":false,\"soundEnabled\":true,\"hasSeeded\":true}}",
+            "{\"schema\":2,\"updatedAt\":1700000000000,\"changedAt\":1699999999000,\"deviceId\":\"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE\",\"state\":{\"units\":[],\"history\":[],\"isRunning\":false,\"soundEnabled\":true,\"hasSeeded\":true}}",
             json);
         var back = JsonCodec.DeserializeEnvelope(json);
         Assert.Equal(envelope.DeviceId, back.DeviceId);
@@ -209,6 +209,7 @@ public class JsonParityTests
         const string legacy =
             "{\"schema\":1,\"updatedAt\":1700000000000,\"deviceId\":\"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE\",\"state\":{\"units\":[],\"history\":[],\"isRunning\":false,\"soundEnabled\":true,\"hasSeeded\":true}}";
         var legacyBack = JsonCodec.DeserializeEnvelope(legacy);
+        Assert.Equal(1, legacyBack.Schema);
         Assert.Null(legacyBack.ChangedAt);
         Assert.Equal(1700000000000, legacyBack.UpdatedAt);
         Assert.True(legacyBack.State.HasSeeded);

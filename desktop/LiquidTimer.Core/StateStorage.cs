@@ -85,6 +85,29 @@ public sealed class SyncConfig
     public string? LastRemoteETag { get; set; }
     public bool Dirty { get; set; }
     public long DirtyAtMs { get; set; }
+    public string? LastSyncedStateJson { get; set; }
+
+    /// <summary>Last synced base state used for three-way merge; null when absent/corrupt.</summary>
+    public AppState? BaseState()
+    {
+        if (string.IsNullOrEmpty(LastSyncedStateJson))
+        {
+            return null;
+        }
+        try
+        {
+            return JsonCodec.DeserializeState(LastSyncedStateJson);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public void SetBaseState(AppState? state)
+    {
+        LastSyncedStateJson = state is null ? null : JsonCodec.SerializeState(state);
+    }
 
     /// <summary>Same charset as iOS SyncManager.generateSyncCode (excludes confusing 0/1/i/l/o).</summary>
     public const string SyncCodeAlphabet = "abcdefghjkmnpqrstuvwxyz23456789";

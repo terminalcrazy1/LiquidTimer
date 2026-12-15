@@ -122,6 +122,9 @@ struct SseParser: Sendable {
 /// Wire protocol is shared with the desktop client; see implementer-MEMORY.md.
 @MainActor
 final class SyncManager: ObservableObject {
+    static let currentSchema = 2
+    static let legacySchema = 1
+
     @Published private(set) var status: SyncStatus
 
     @Published private(set) var enabled: Bool = false
@@ -137,6 +140,7 @@ final class SyncManager: ObservableObject {
     private var refreshToken: String?
     private var lastRemoteUpdatedAt: Int64 = 0
     private var lastRemoteETag: String?
+    private var lastSyncedState: AppState?
 
     // In-memory auth token cache.
     private var idToken: String?
@@ -184,6 +188,7 @@ final class SyncManager: ObservableObject {
         static let refreshToken = "refreshToken"
         static let lastRemoteUpdatedAt = "lastRemoteUpdatedAt"
         static let lastRemoteETag = "lastRemoteETag"
+        static let lastSyncedState = "lastSyncedState"
         static let dirty = "dirty"
         static let dirtyAtMs = "dirtyAtMs"
     }
@@ -257,6 +262,11 @@ final class SyncManager: ObservableObject {
         let loadedRefreshToken = defaults.string(forKey: Key.refreshToken)
         let loadedLastUpdated = Int64(defaults.integer(forKey: Key.lastRemoteUpdatedAt))
         let loadedETag = defaults.string(forKey: Key.lastRemoteETag)
+        let loadedLastSyncedState: AppState? = {
+            guard let json = defaults.string(forKey: Key.lastSyncedState),
+                  let data = json.data(using: .utf8) else { return nil }
+            return try? Self.makeDecoder().decode(AppState.self, from: data)
+        }()
         let loadedDirty = defaults.bool(forKey: Key.dirty)
         let loadedDirtyAt = loadedDirty ? Int64(defaults.integer(forKey: Key.dirtyAtMs)) : 0
         let loadedStatus: SyncStatus = loadedEnabled ? .idle : .disabled
@@ -268,6 +278,7 @@ final class SyncManager: ObservableObject {
         self.refreshToken = loadedRefreshToken
         self.lastRemoteUpdatedAt = loadedLastUpdated
         self.lastRemoteETag = loadedETag
+        self.lastSyncedState = loadedLastSyncedState
         self.dirty = loadedDirty
         self.dirtyAtMs = loadedDirtyAt
         self.status = loadedStatus
@@ -446,9 +457,18 @@ final class SyncManager: ObservableObject {
         defaults.set(Int(dirtyAtMs), forKey: Key.dirtyAtMs)
     }
 
+    private func setLastSyncedState(_ state: AppState) {
+        lastSyncedState = state
+        guard let data = try? Self.makeEncoder().encode(state),
+              let json = String(data: data, encoding: .utf8) else { return }
+        defaults.set(json, forKey: Key.lastSyncedState)
+    }
+
     private func resetRemoteBookmarks() {
         lastRemoteUpdatedAt = 0
         lastRemoteETag = nil
+        lastSyncedState = nil
+        defaults.removeObject(forKey: Key.lastSyncedState)
         persistBookmarks()
     }
 
@@ -797,16 +817,18 @@ final class SyncManager: ObservableObject {
     }
 
     private func pullAndReconcile(retryDepth: Int) async throws {
-        // Snapshot local dirty state before the network fetch so a concurrent local save
-        // cannot be overwritten by a remote adopt or have its dirty flag cleared.
+        // Snapshot local state and dirty metadata before the network fetch so a concurrent
+        // local save cannot be overwritten by an adopt/merge or have its dirty flag cleared.
         let dirtyAtFetchStart = dirtyAtMs
+        let wasDirtyAtFetchStart = dirty
+        let localAtFetchStart = store.state
         let fetched = try await fetchRemote()
         guard let remote = fetched.envelope else {
             // Remote document is null -> push local state.
             try await pushLocal(ifMatch: nil, remoteUpdatedAt: nil)
             return
         }
-        guard remote.schema == 1 else {
+        guard remote.schema == Self.legacySchema || remote.schema == Self.currentSchema else {
             throw SyncError.unsupportedSchema(remote.schema)
         }
         let isOwnEcho = remote.deviceId == deviceId
@@ -816,8 +838,8 @@ final class SyncManager: ObservableObject {
             if dirty {
                 if !isOwnEcho {
                     let merged = Self.mergeHistory(
-                        primary: store.state.history,
-                        secondary: remote.state.history
+                        primary: remote.state.history,
+                        secondary: store.state.history
                     )
                     applyLocalHistoryMerge(merged)
                 }
@@ -827,7 +849,20 @@ final class SyncManager: ObservableObject {
                     retryDepth: retryDepth
                 )
             } else {
-                status = .synced
+                if lastSyncedState == nil {
+                    setLastSyncedState(remote.state)
+                }
+                if remote.schema == Self.legacySchema {
+                    try await pushOrRetry(
+                        etag: fetched.etag ?? lastRemoteETag,
+                        remoteUpdatedAt: remote.updatedAt,
+                        retryDepth: retryDepth,
+                        stateOverride: store.state,
+                        changedAtOverride: remote.changedAt ?? remote.updatedAt
+                    )
+                } else {
+                    status = .synced
+                }
             }
             return
         }
@@ -837,12 +872,21 @@ final class SyncManager: ObservableObject {
             lastRemoteUpdatedAt = remote.updatedAt
             lastRemoteETag = fetched.etag
             persistBookmarks()
+            setLastSyncedState(remote.state)
             if dirty {
                 // Local changes made after the echoed write are still pending; push them.
                 try await pushOrRetry(
                     etag: fetched.etag ?? lastRemoteETag,
                     remoteUpdatedAt: remote.updatedAt,
                     retryDepth: retryDepth
+                )
+            } else if remote.schema == Self.legacySchema {
+                try await pushOrRetry(
+                    etag: fetched.etag ?? lastRemoteETag,
+                    remoteUpdatedAt: remote.updatedAt,
+                    retryDepth: retryDepth,
+                    stateOverride: remote.state,
+                    changedAtOverride: remote.changedAt ?? remote.updatedAt
                 )
             } else {
                 status = .synced
@@ -851,49 +895,62 @@ final class SyncManager: ObservableObject {
         }
 
         let remoteChangedAt = remote.changedAt ?? remote.updatedAt
-        let localDeviceId = deviceId.lowercased()
-        let remoteDeviceId = remote.deviceId.lowercased()
-        let remoteWins = remoteChangedAt > dirtyAtMs
-            || (remoteChangedAt == dirtyAtMs && remoteDeviceId > localDeviceId)
 
-        if !dirty || remoteWins {
-            if dirty && dirtyAtMs != dirtyAtFetchStart {
-                // A local save raced the fetch, so the snapshot behind the remote-wins
-                // decision is stale. Re-run the reconcile with a fresh snapshot instead of
-                // blind local-wins (which would discard a newer remote tuple) or adopting
-                // over a newer local edit. Bounded so repeated races still converge.
-                guard retryDepth == 0 else {
-                    try await adoptRemoteWithHistory(
-                        remote,
-                        etag: fetched.etag,
-                        retryDepth: retryDepth,
-                        dirtyAtSnapshot: dirtyAtMs
-                    )
-                    return
-                }
+        // A local save raced the fetch: re-run once with a fresh snapshot, then fall back to
+        // the current local state so the retry stays bounded.
+        var snapshotDirtyAt = dirtyAtFetchStart
+        var snapshotWasDirty = wasDirtyAtFetchStart
+        var localSnapshot = localAtFetchStart
+        if dirty != wasDirtyAtFetchStart || dirtyAtMs != dirtyAtFetchStart {
+            if retryDepth == 0 {
                 try await pullAndReconcile(retryDepth: 1)
                 return
             }
-            try await adoptRemoteWithHistory(
-                remote,
-                etag: fetched.etag,
-                retryDepth: retryDepth,
-                dirtyAtSnapshot: dirtyAtFetchStart
-            )
+            snapshotDirtyAt = dirtyAtMs
+            snapshotWasDirty = dirty
+            localSnapshot = store.state
+        }
+
+        let merged = Self.mergeStates(base: lastSyncedState, local: localSnapshot, remote: remote.state)
+
+        if !snapshotWasDirty {
+            if !Self.statesEqual(merged, remote.state) || remote.schema == Self.legacySchema {
+                // Local is clean but contributed extras (or legacy promotion): defer base/bookmark
+                // updates until the push commits so a 412 re-pull merges against the old base.
+                if !Self.statesEqual(store.state, merged) {
+                    store.applyRemote(state: merged)
+                }
+                try await pushOrRetry(
+                    etag: fetched.etag ?? lastRemoteETag,
+                    remoteUpdatedAt: remote.updatedAt,
+                    retryDepth: retryDepth,
+                    stateOverride: merged,
+                    changedAtOverride: remoteChangedAt
+                )
+            } else {
+                // Local is clean and contributed nothing: adopt remote state.
+                adoptRemoteState(
+                    merged,
+                    updatedAt: remote.updatedAt,
+                    etag: fetched.etag,
+                    dirtyAtSnapshot: snapshotDirtyAt
+                )
+            }
             return
         }
 
-        // Local state is dirty and wins on (changedAt, deviceId): union remote history
-        // into local state, then conditional PUT with local changedAt/deviceId.
-        let mergedLocalHistory = Self.mergeHistory(
-            primary: store.state.history,
-            secondary: remote.state.history
-        )
-        applyLocalHistoryMerge(mergedLocalHistory)
+        // Local dirty and remote newer: always merge remote changes into local, then push
+        // the merged state conditionally (no changedAt/deviceId winner race).
+        if !Self.statesEqual(store.state, merged) {
+            store.applyRemote(state: merged)
+        }
+        let mergedChangedAt = max(snapshotDirtyAt, remoteChangedAt)
         try await pushOrRetry(
             etag: fetched.etag,
             remoteUpdatedAt: remote.updatedAt,
-            retryDepth: retryDepth
+            retryDepth: retryDepth,
+            stateOverride: merged,
+            changedAtOverride: mergedChangedAt
         )
     }
 
@@ -920,38 +977,6 @@ final class SyncManager: ObservableObject {
         }
     }
 
-    /// Remote wins or local clean adopt: union history (remote primary), apply clean,
-    /// and push the merged state immediately when local had history extras.
-    private func adoptRemoteWithHistory(
-        _ remote: SyncEnvelope,
-        etag: String?,
-        retryDepth: Int,
-        dirtyAtSnapshot: Int64
-    ) async throws {
-        let remoteChangedAt = remote.changedAt ?? remote.updatedAt
-        let mergedHistory = Self.mergeHistory(
-            primary: remote.state.history,
-            secondary: store.state.history
-        )
-        var mergedState = remote.state
-        mergedState.history = mergedHistory
-        adoptRemoteState(
-            mergedState,
-            updatedAt: remote.updatedAt,
-            etag: etag,
-            dirtyAtSnapshot: dirtyAtSnapshot
-        )
-        if mergedHistory != remote.state.history {
-            try await pushOrRetry(
-                etag: etag ?? lastRemoteETag,
-                remoteUpdatedAt: remote.updatedAt,
-                retryDepth: retryDepth,
-                stateOverride: mergedState,
-                changedAtOverride: remoteChangedAt
-            )
-        }
-    }
-
     private func adoptRemoteState(
         _ state: AppState,
         updatedAt: Int64,
@@ -961,6 +986,7 @@ final class SyncManager: ObservableObject {
         lastRemoteUpdatedAt = updatedAt
         lastRemoteETag = etag
         persistBookmarks()
+        setLastSyncedState(state)
         if dirtyAtMs == dirtyAtSnapshot {
             dirty = false
             dirtyAtMs = 0
@@ -980,6 +1006,215 @@ final class SyncManager: ObservableObject {
         var mergedState = store.state
         mergedState.history = merged
         store.applyRemote(state: mergedState)
+    }
+
+    // MARK: - Three-way state merge
+
+    /// Deterministic three-way merge shared with desktop StateMerge.Merge.
+    /// History is the remote-primary union; units are resolved over base/local/remote by id
+    /// with field-wise conflict resolution (remote wins ties/new conflicts); scalars use the
+    /// same field pick. Output ordering is deterministic and inputs are not mutated.
+    nonisolated static func mergeStates(base: AppState?, local: AppState, remote: AppState) -> AppState {
+        var baseUnits: [String: TimerUnit] = [:]
+        var localUnits: [String: TimerUnit] = [:]
+        var remoteUnits: [String: TimerUnit] = [:]
+        for unit in base?.units ?? [] {
+            baseUnits[unitKey(unit.id)] = unit
+        }
+        for unit in local.units {
+            localUnits[unitKey(unit.id)] = unit
+        }
+        for unit in remote.units {
+            remoteUnits[unitKey(unit.id)] = unit
+        }
+
+        var resolved: [String: TimerUnit] = [:]
+        var keys = Set<String>()
+        keys.formUnion(baseUnits.keys)
+        keys.formUnion(localUnits.keys)
+        keys.formUnion(remoteUnits.keys)
+        for key in keys {
+            if let merged = resolveUnit(
+                base: baseUnits[key],
+                local: localUnits[key],
+                remote: remoteUnits[key]
+            ) {
+                resolved[key] = merged
+            }
+        }
+
+        let units = orderUnits(base: base, local: local, remote: remote, resolved: resolved)
+        let hasBase = base != nil
+        return AppState(
+            units: units,
+            history: mergeHistory(primary: remote.history, secondary: local.history),
+            isRunning: pickField(
+                hasBase: hasBase,
+                base: base?.isRunning ?? false,
+                local: local.isRunning,
+                remote: remote.isRunning
+            ),
+            soundEnabled: pickField(
+                hasBase: hasBase,
+                base: base?.soundEnabled ?? true,
+                local: local.soundEnabled,
+                remote: remote.soundEnabled
+            ),
+            hasSeeded: pickField(
+                hasBase: hasBase,
+                base: base?.hasSeeded ?? false,
+                local: local.hasSeeded,
+                remote: remote.hasSeeded
+            )
+        )
+    }
+
+    nonisolated static func statesEqual(_ a: AppState, _ b: AppState) -> Bool {
+        a.units == b.units
+            && a.history == b.history
+            && a.isRunning == b.isRunning
+            && a.soundEnabled == b.soundEnabled
+            && a.hasSeeded == b.hasSeeded
+    }
+
+    nonisolated private static func unitKey(_ id: UUID) -> String {
+        id.uuidString.lowercased()
+    }
+
+    nonisolated private static func resolveUnit(
+        base: TimerUnit?,
+        local: TimerUnit?,
+        remote: TimerUnit?
+    ) -> TimerUnit? {
+        if local == remote { return local }
+        if remote == base { return local }
+        if local == base { return remote }
+        if local == nil { return remote }
+        if remote == nil { return nil }
+        guard let local, let remote else { return nil }
+        return mergeUnitFields(base: base, local: local, remote: remote)
+    }
+
+    nonisolated private static func mergeUnitFields(
+        base: TimerUnit?,
+        local: TimerUnit,
+        remote: TimerUnit
+    ) -> TimerUnit {
+        let hasBase = base != nil
+        var merged = local
+        merged.name = pickField(
+            hasBase: hasBase,
+            base: base?.name ?? "",
+            local: local.name,
+            remote: remote.name
+        )
+        merged.kind = pickField(
+            hasBase: hasBase,
+            base: base?.kind ?? .standaloneUp,
+            local: local.kind,
+            remote: remote.kind
+        )
+        merged.targetSeconds = pickField(
+            hasBase: hasBase,
+            base: base?.targetSeconds ?? 0,
+            local: local.targetSeconds,
+            remote: remote.targetSeconds
+        )
+        merged.accumulatedSeconds = pickField(
+            hasBase: hasBase,
+            base: base?.accumulatedSeconds ?? 0,
+            local: local.accumulatedSeconds,
+            remote: remote.accumulatedSeconds
+        )
+        merged.startedAt = pickField(
+            hasBase: hasBase,
+            base: base?.startedAt,
+            local: local.startedAt,
+            remote: remote.startedAt
+        )
+        merged.cycleStart = pickField(
+            hasBase: hasBase,
+            base: base?.cycleStart ?? local.cycleStart,
+            local: local.cycleStart,
+            remote: remote.cycleStart
+        )
+        merged.resetRule = pickField(
+            hasBase: hasBase,
+            base: base?.resetRule ?? .none,
+            local: local.resetRule,
+            remote: remote.resetRule
+        )
+        merged.alarmFired = pickField(
+            hasBase: hasBase,
+            base: base?.alarmFired ?? false,
+            local: local.alarmFired,
+            remote: remote.alarmFired
+        )
+        merged.isEnabled = pickField(
+            hasBase: hasBase,
+            base: base?.isEnabled ?? false,
+            local: local.isEnabled,
+            remote: remote.isEnabled
+        )
+        merged.pairID = pickField(
+            hasBase: hasBase,
+            base: base?.pairID,
+            local: local.pairID,
+            remote: remote.pairID
+        )
+        return merged
+    }
+
+    nonisolated private static func pickField<T: Equatable>(
+        hasBase: Bool,
+        base: T,
+        local: T,
+        remote: T
+    ) -> T {
+        if local == remote { return local }
+        if hasBase && local == base { return remote }
+        if hasBase && remote == base { return local }
+        return remote
+    }
+
+    nonisolated private static func orderUnits(
+        base: AppState?,
+        local: AppState,
+        remote: AppState,
+        resolved: [String: TimerUnit]
+    ) -> [TimerUnit] {
+        var ordered: [TimerUnit] = []
+        var added = Set<String>()
+        if let base {
+            var baseKeys = Set<String>()
+            for unit in base.units {
+                let key = unitKey(unit.id)
+                if !baseKeys.insert(key).inserted { continue }
+                if let merged = resolved[key], added.insert(key).inserted {
+                    ordered.append(merged)
+                }
+            }
+            let newKeys = resolved.keys.filter { !baseKeys.contains($0) }.sorted()
+            for key in newKeys {
+                if added.insert(key).inserted, let merged = resolved[key] {
+                    ordered.append(merged)
+                }
+            }
+        } else {
+            for unit in local.units {
+                let key = unitKey(unit.id)
+                if added.insert(key).inserted, let merged = resolved[key] {
+                    ordered.append(merged)
+                }
+            }
+            for unit in remote.units {
+                let key = unitKey(unit.id)
+                if added.insert(key).inserted, let merged = resolved[key] {
+                    ordered.append(merged)
+                }
+            }
+        }
+        return ordered
     }
 
     /// Deterministic entry-id union matching the desktop C# algorithm:
@@ -1080,7 +1315,7 @@ final class SyncManager: ObservableObject {
             max(max(capturedDirtyAt, sentChangedAt), max(lastRemoteUpdatedAt + 1, (remoteUpdatedAt ?? 0) + 1))
         )
         let envelope = SyncEnvelope(
-            schema: 1,
+            schema: Self.currentSchema,
             updatedAt: sentUpdatedAt,
             changedAt: sentChangedAt,
             deviceId: deviceId,
@@ -1116,6 +1351,7 @@ final class SyncManager: ObservableObject {
         if let newEtag = http.value(forHTTPHeaderField: "ETag") {
             lastRemoteETag = newEtag
         }
+        setLastSyncedState(envelope.state)
         persistBookmarks()
         if dirtyAtMs == capturedDirtyAt {
             dirty = false

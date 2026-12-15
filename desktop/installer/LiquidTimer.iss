@@ -27,6 +27,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayName={#AppName}
+SetupIconFile=..\LiquidTimer.Desktop\Assets\AppIcon.ico
 UninstallDisplayIcon={app}\{#AppExeName}
 CloseApplications=yes
 
