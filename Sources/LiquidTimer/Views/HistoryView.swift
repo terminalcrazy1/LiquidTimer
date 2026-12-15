@@ -34,7 +34,6 @@ struct HistoryView: View {
                         } label: {
                             Label("Clear History", systemImage: "trash")
                         }
-                        .buttonStyle(.glass)
                     }
                 }
             }

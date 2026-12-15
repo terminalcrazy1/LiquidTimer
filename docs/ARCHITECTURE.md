@@ -12,8 +12,9 @@ LiquidTimer is a single iOS target with no external dependencies. SwiftUI views 
 | `Sources/LiquidTimer/Services/AlarmPlayer.swift` | Foreground alarm audio session, haptics, and looping WAV playback. |
 | `Sources/LiquidTimer/Services/NotificationDelegate.swift` | `UNUserNotificationCenterDelegate` and notification auth state mapping. |
 | `Sources/LiquidTimer/Views/ContentView.swift` | Ambient background, tab bar, scene-phase hooks, alarm overlay. |
-| `Sources/LiquidTimer/Views/TimersView.swift` | Timer cards, global Start/Stop, add/edit sheet entry points. |
-| `Sources/LiquidTimer/Views/TimerEditorSheet.swift` | Add/edit form, target pickers, reset-rule editor, delete. |
+| `Sources/LiquidTimer/Views/TimersView.swift` | Timer cards, global Start/Stop, add/edit entry points. |
+| `Sources/LiquidTimer/Views/TimerEditorSheet.swift` | Add/edit form, target pickers, reset-rule editor, confirmed delete. |
+| `Sources/LiquidTimer/Views/AdjustTimerSheet.swift` | Adjust sheet: add/subtract duration with a result preview. |
 | `Sources/LiquidTimer/Views/HistoryView.swift` | Newest-first history list and clear action. |
 | `Sources/LiquidTimer/Views/SettingsView.swift` | Notification permission, alarm sound toggle, app info. |
 | `Sources/LiquidTimer/Resources/` | `alarm.wav` and the `Assets.xcassets` catalog. |
@@ -33,7 +34,7 @@ LiquidTimer is a single iOS target with no external dependencies. SwiftUI views 
 
 ### Storage
 
-`TimerStore` persists the full `AppState` as pretty-printed JSON with ISO 8601 dates at `Application Support/LiquidTimer/state.json`, written atomically (`TimerStore.swift:34-61`). Load failures fall back to an empty `AppState`; init then takes the seed path, which writes a fresh state (`TimerStore.swift:18-26`).
+`TimerStore` persists the full `AppState` as pretty-printed JSON with ISO 8601 dates at `Application Support/LiquidTimer/state.json`, written atomically (`TimerStore.swift:34-61`). Load failures fall back to an empty `AppState`; init then takes the seed path, which writes a fresh state (`TimerStore.swift:18-30`).
 
 Seeding runs once when there are no units and `hasSeeded` is false. It creates a linked pair with `pairID`: Screen Time at 20h and Violent / FPS at 5h (`TimerStore.swift:63-92`).
 
@@ -49,9 +50,9 @@ elapsed(at)   = accumulatedSeconds + max(0, at - startedAt)   when startedAt != 
 remaining(at) = targetSeconds - elapsed(at)                  (no clamp)
 ```
 
-Countdowns keep counting negative past zero, shown in red in the UI (`TimersView.swift:214-235`).
+Countdowns keep counting negative past zero, shown in red in the UI (`TimersView.swift:231-237`).
 
-A unit is "live" when `state.isRunning`, `isEnabled`, and `startedAt != nil` are all true (`TimerStore.swift:114-125`).
+A unit is "live" when `state.isRunning`, `isEnabled`, and `startedAt != nil` are all true (`TimerStore.swift:114-120`).
 
 ### Start and Stop
 
@@ -66,6 +67,7 @@ A unit is "live" when `state.isRunning`, `isEnabled`, and `startedAt != nil` are
 - Enabling while globally running stamps `startedAt = now` on units that have none.
 - Disabling folds active time and clears `startedAt`.
 - Disabled units keep their accumulated time but are skipped by global Start/Stop and by alarms.
+- Manual reset and adjust build the same `pairID` target set before changing units.
 
 ### Ticker and display refresh
 
@@ -75,16 +77,17 @@ A unit is "live" when `state.isRunning`, `isEnabled`, and `startedAt != nil` are
 
 ### Editing
 
-- `addStandalone` trims names with fallbacks ("Timer", "Countdown"), clamps targets to 0, and coerces `linkedPair` to `standaloneDown` (`TimerStore.swift:335-352`).
-- `addPair` creates two `linkedPair` units sharing a new `pairID`; each gets its own target and reset rule (`TimerStore.swift:354-392`).
-- `updateUnit` changes name, target, and rule. Changing the target clears `alarmFired`. Changing the rule sets `cycleStart = now` so new schedules do not generate retroactive catch-up history. It then ticks and reschedules notifications (`TimerStore.swift:394-412`).
-- `deleteUnit` removes the unit and every member of its pair (`TimerStore.swift:414-423`).
+- `addStandalone` trims names with fallbacks ("Timer", "Countdown"), clamps targets to 0, and coerces `linkedPair` to `standaloneDown` (`TimerStore.swift:407-424`).
+- `addPair` creates two `linkedPair` units sharing a new `pairID`; each gets its own target and reset rule (`TimerStore.swift:426-464`).
+- `updateUnit` changes name, target, and rule. Changing the target clears `alarmFired`. Changing the rule sets `cycleStart = now` so new schedules do not generate retroactive catch-up history. It then ticks and reschedules notifications (`TimerStore.swift:466-484`).
+- `deleteUnit` removes the unit and every member of its pair, then reschedules notifications (`TimerStore.swift:486-495`).
+- `pairPartner(of:)` returns the other member of a unit's pair, if any (`TimerStore.swift:497-500`).
 
 ## Alarms
 
-A countdown alarms when remaining crosses `<= 0` and has not already fired this cycle. `checkAlarms` requires the unit to be enabled, globally running, started, a countdown, with `targetSeconds > 0` and `alarmFired == false`. Matching units set `alarmFired = true`; if any matched, `activateAlarm` shows the overlay and starts audio (`TimerStore.swift:294-320`).
+A countdown alarms when remaining crosses `<= 0` and has not already fired this cycle. `checkAlarms` requires the unit to be enabled, globally running, started, a countdown, with `targetSeconds > 0` and `alarmFired == false`. Matching units set `alarmFired = true`; if any matched, `activateAlarm` shows the overlay and starts audio (`TimerStore.swift:364-386`).
 
-The overlay (`AlarmOverlayView`) lists the fired timer names and offers Stop Alarm, which clears the overlay and stops the player (`TimerStore.swift:322-326`, `ContentView.swift:76-125`). Timers keep running after dismissal; `alarmFired` prevents a second alert until a reset or target edit clears it.
+The overlay (`AlarmOverlayView`) lists the fired timer names and offers Stop Alarm, which clears the overlay and stops the player (`TimerStore.swift:388-398`, `ContentView.swift:76-125`). Timers keep running after dismissal; `alarmFired` prevents a second alert until a reset, target edit, or adjust back under target clears it.
 
 ### AlarmPlayer
 
@@ -92,19 +95,25 @@ The overlay (`AlarmOverlayView`) lists the fired timer names and offers Stop Ala
 
 ### Local notifications
 
-`rescheduleNotifications` removes all pending requests, then, only while globally running, schedules one time-interval request for each enabled, started, countdown unit with a positive target and remaining time, not yet fired. Requests use identifier `deadline-<unitID>`, a time-sensitive interruption level, default sound when `soundEnabled` is on, and a trigger of `max(1, remaining)` seconds. If permission is not determined, authorization is requested first (`TimerStore.swift:486-516`). Permission is requested with `.alert`, `.sound`, and `.badge` (`TimerStore.swift:466-473`).
+`rescheduleNotifications` removes all pending requests, then, only while globally running, schedules one time-interval request for each enabled, started, countdown unit with a positive target and remaining time, not yet fired. Requests use identifier `deadline-<unitID>`, a time-sensitive interruption level, default sound when `soundEnabled` is on, and a trigger of `max(1, remaining)` seconds. If permission is not determined, authorization is requested first (`TimerStore.swift:558-588`). Permission is requested with `.alert`, `.sound`, and `.badge` (`TimerStore.swift:538-545`).
 
 `NotificationDelegate` is set on `UNUserNotificationCenter.current()` during store init (`TimerStore.swift:14`, `TimerStore.swift:21`). Its `willPresent` handler lets notifications show as banner, list, and sound while the app is foregrounded (`NotificationDelegate.swift:4-20`). `NotificationAuthState` maps `UNAuthorizationStatus` for display in Settings (`NotificationDelegate.swift:22-51`).
 
 ### Catch-up
 
-`processCatchUp` runs `checkAlarms(trigger: true)`, then `processScheduledResets`, saves if anything changed, and reschedules notifications (`TimerStore.swift:453-462`). It is called on store init (launch) and whenever `scenePhase` becomes `.active` (`TimerStore.swift:29`, `ContentView.swift:66-72`). This catches alarms and scheduled resets missed while the app was suspended or terminated, because `isRunning`, `startedAt`, and saved state restore on launch. Backgrounding saves state and reschedules notifications (`TimerStore.swift:448-451`).
+`processCatchUp` runs `checkAlarms(trigger: true)`, then `processScheduledResets`, saves if anything changed, and reschedules notifications (`TimerStore.swift:525-534`). It is called on store init (launch) and whenever `scenePhase` becomes `.active` (`TimerStore.swift:29`, `ContentView.swift:66-72`). This catches alarms and scheduled resets missed while the app was suspended or terminated, because `isRunning`, `startedAt`, and saved state restore on launch. Backgrounding saves state and reschedules notifications (`TimerStore.swift:520-523`).
 
 ## Resets
 
 ### Manual reset
 
-`manualReset(id:)` snapshots elapsed and remaining at `now`, appends a `.manual` history entry covering `cycleStart` to `now`, then zeroes accumulated time, sets `cycleStart = now`, clears `alarmFired`, and restarts `startedAt = now` if the unit was live. It saves and reschedules notifications (`TimerStore.swift:215-238`).
+`manualReset(id:)` targets the unit and, if it has a `pairID`, every member of the pair. For each target it snapshots elapsed and remaining at `now` and appends a `.manual` history entry covering that member's `cycleStart` to `now`. It then zeroes accumulated time, sets `cycleStart = now`, clears `alarmFired`, and restarts `startedAt = now` if the member was live; paused members get `startedAt = nil`. It saves and reschedules notifications (`TimerStore.swift:215-249`).
+
+### Manual adjust
+
+`adjust(id:elapsedDelta:now:)` reads the anchor's elapsed time at `now`, computes `max(0, currentElapsed + elapsedDelta)`, and writes that same value to every member of its pair (or just the unit when standalone). Live members restart at `now`; paused members store the new elapsed as `accumulatedSeconds` and clear `startedAt`. Countdowns whose new elapsed is under target clear `alarmFired`, which re-arms the alarm. `cycleStart` and history are not touched, and the method has no early return for a zero delta. It saves, reschedules notifications, and ticks (`TimerStore.swift:253-278`).
+
+The caller passes an elapsed delta, not a displayed delta. For countdowns, adding displayed time means subtracting elapsed time, so `AdjustTimerSheet` negates the signed amount before calling the store (`AdjustTimerSheet.swift:65-71`).
 
 ### Scheduled resets
 
@@ -115,16 +124,18 @@ The overlay (`AlarmOverlayView`) lists the fired timer names and offers Stop Ala
 - `custom` requires `intervalSeconds >= 1` and returns the anchor or the next anchor-aligned step after the date.
 - `none` returns nil.
 
-`processScheduledResets` iterates units with a non-`none` rule. Starting from `nextDue(after: unit.cycleStart)`, it replays every due date at or before `now` in order, capped at 500 iterations per unit per call. For each due date it records the elapsed and remaining at that exact instant, resets accumulated time, sets `cycleStart = dueDate`, clears `alarmFired`, and restarts from `dueDate` only if the unit was live at that moment (`TimerStore.swift:242-280`). Because the tick and catch-up paths call this repeatedly, missed occurrences are replayed in order on the next tick, foreground, or launch.
+`processScheduledResets` groups units by `pairID`, with unpaired units in their own single-member groups. Within each group it loops up to 500 times per call: it takes `nextDue(after: cycleStart)` for every member with a non-`none` rule, picks the earliest due date, and stops when there is none or it is after `now` (`TimerStore.swift:282-352`).
 
-History appends in order and trims the oldest entries beyond `historyLimit` (1000) (`TimerStore.swift:12`, `TimerStore.swift:282-288`). `clearHistory` empties the list (`TimerStore.swift:328-331`).
+At each due date every member of the group resets, including a pair partner whose own rule is `.none`. For each member it records elapsed and remaining at `dueDate`, zeroes accumulated time, sets `cycleStart = dueDate`, clears `alarmFired`, and restarts from `dueDate` only if the member was live at that moment (`TimerStore.swift:316-336`). Because the tick and catch-up paths call this repeatedly, missed occurrences are replayed in order on the next tick, foreground, or launch.
+
+Entries from all groups are sorted by `periodEnd` before appending, so history interleaves groups chronologically; entries at the same instant keep their selection order (`TimerStore.swift:341-348`). `appendHistory` trims the oldest entries beyond `historyLimit` (1000) (`TimerStore.swift:12`, `TimerStore.swift:354-360`). `clearHistory` empties the list (`TimerStore.swift:400-403`).
 
 ## UI and Liquid Glass
 
 `ContentView` layers an `AmbientBackground` (light/dark gradients with blurred color circles) behind a three-tab `TabView`: Timers, History, Settings. The alarm overlay sits on top with a higher z-index and fade/scale animation (`ContentView.swift:3-74`). Views use native Liquid Glass APIs: `GlassEffectContainer`, `.glassEffect(_:in:)`, `.buttonStyle(.glass)`, and `.buttonStyle(.glassProminent)` throughout `TimersView`, `ContentView`, `HistoryView`, and `SettingsView`.
 
-- **Timers tab:** cards show the timer name, mode badge, pair badge, enable toggle, large value block, status pill (Disabled, Running, Paused, Ready), reset-rule summary, Reset button, and Schedule button that opens the editor. Global Start/Stop sits in a bottom glass bar and acts on enabled timers; each button is disabled when the action would be a no-op (`TimersView.swift:84-119`, `TimersView.swift:145-209`).
-- **Editor:** add mode picks a kind and shows one or two sets of name/target steppers plus reset-rule editors; edit mode loads the unit and its pair partner and offers delete. Rule kinds are None, Daily, Weekly, Monthly, and Custom Interval (`TimerEditorSheet.swift:230-262`, `TimerEditorSheet.swift:276-318`). Rule changes apply from save time.
+- **Timers tab:** cards show the timer name, mode badge, pair badge, enable toggle, large value block, status pill (Disabled, Running, Paused, Ready), reset-rule summary, and three action buttons: Reset (manual reset), Adjust (opens `AdjustTimerSheet`), and Edit (opens the editor). The add button sits in the top toolbar. Global Start/Stop sits in a bottom glass bar and acts on enabled timers; each button is disabled when the action would be a no-op (`TimersView.swift:83-118`, `TimersView.swift:149-226`). `AdjustTimerSheet` shows the current displayed value, an Add/Subtract picker, hour/minute/second steppers, and a result preview; Apply is disabled for a zero delta (`AdjustTimerSheet.swift:22-140`).
+- **Editor:** add mode picks a kind and shows one or two sets of name/target steppers plus reset-rule editors; edit mode loads the unit and its pair partner and offers a destructive Delete button with a confirmation dialog. Confirming removes a standalone timer or both members of a linked pair and cancels their pending notifications (`TimerEditorSheet.swift:209-225`, `TimerEditorSheet.swift:177-185`). Rule kinds are None, Daily, Weekly, Monthly, and Custom Interval (`TimerEditorSheet.swift:245-277`). Rule changes apply from save time.
 - **History tab:** renders `state.history.reversed()` newest first, with period range, reset-type badge, final elapsed, and final remaining; negative remaining is red. Toolbar clears history (`HistoryView.swift:3-64`, `HistoryView.swift:66-121`).
 - **Settings tab:** shows notification permission label with Allow / Open System Settings and Refresh buttons, the loud in-app alarm toggle, and an info card with timer/history counts and hardcoded version text "1.0" (`SettingsView.swift:33-163`).
 

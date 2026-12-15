@@ -121,6 +121,7 @@ struct TimerEditorSheet: View {
     @State private var loaded = false
     @State private var editingFirst: TimerUnit?
     @State private var editingSecond: TimerUnit?
+    @State private var showDeleteConfirmation = false
 
     private var isEditing: Bool {
         if case .edit = mode { return true }
@@ -176,10 +177,7 @@ struct TimerEditorSheet: View {
                     if isEditing {
                         Section {
                             Button(role: .destructive) {
-                                if let id = editingFirst?.id {
-                                    store.deleteUnit(id: id)
-                                }
-                                dismiss()
+                                showDeleteConfirmation = true
                             } label: {
                                 Label(isPair ? "Delete Linked Pair" : "Delete Timer", systemImage: "trash")
                             }
@@ -207,6 +205,23 @@ struct TimerEditorSheet: View {
             }
             .onAppear {
                 loadIfNeeded()
+            }
+            .confirmationDialog(
+                isPair ? "Delete Linked Pair" : "Delete Timer",
+                isPresented: $showDeleteConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Delete", role: .destructive) {
+                    if let id = editingFirst?.id {
+                        store.deleteUnit(id: id)
+                    }
+                    dismiss()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(isPair
+                     ? "This removes both linked timers and cancels their pending notifications."
+                     : "This removes the timer and cancels its pending notifications.")
             }
         }
     }

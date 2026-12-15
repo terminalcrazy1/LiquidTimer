@@ -213,28 +213,68 @@ final class TimerStore: ObservableObject {
     // MARK: - Manual reset
 
     func manualReset(id: UUID, now: Date = Date()) {
-        guard let index = state.units.firstIndex(where: { $0.id == id }) else { return }
-        var unit = state.units[index]
-        let elapsedNow = elapsed(for: unit, at: now)
-        let remainingNow = unit.targetSeconds - elapsedNow
-        let entry = HistoryEntry(
-            unitID: unit.id,
-            unitName: unit.name,
-            resetType: .manual,
-            periodStart: unit.cycleStart,
-            periodEnd: now,
-            finalElapsed: elapsedNow,
-            finalRemaining: remainingNow
-        )
-        appendHistory([entry])
-        let active = unitIsLive(unit)
-        unit.accumulatedSeconds = 0
-        unit.cycleStart = now
-        unit.alarmFired = false
-        unit.startedAt = active ? now : nil
-        state.units[index] = unit
+        guard let anchor = state.units.first(where: { $0.id == id }) else { return }
+        let targetIDs: Set<UUID>
+        if let pairID = anchor.pairID {
+            targetIDs = Set(state.units.filter { $0.pairID == pairID }.map { $0.id })
+        } else {
+            targetIDs = [id]
+        }
+        var entries: [HistoryEntry] = []
+        var units = state.units
+        for index in units.indices where targetIDs.contains(units[index].id) {
+            var unit = units[index]
+            let elapsedNow = elapsed(for: unit, at: now)
+            let remainingNow = unit.targetSeconds - elapsedNow
+            entries.append(HistoryEntry(
+                unitID: unit.id,
+                unitName: unit.name,
+                resetType: .manual,
+                periodStart: unit.cycleStart,
+                periodEnd: now,
+                finalElapsed: elapsedNow,
+                finalRemaining: remainingNow
+            ))
+            let active = unitIsLive(unit)
+            unit.accumulatedSeconds = 0
+            unit.cycleStart = now
+            unit.alarmFired = false
+            unit.startedAt = active ? now : nil
+            units[index] = unit
+        }
+        state.units = units
+        appendHistory(entries)
         save()
         rescheduleNotifications(now: now)
+    }
+
+    // MARK: - Manual adjust
+
+    func adjust(id: UUID, elapsedDelta: Double, now: Date = Date()) {
+        guard let anchor = state.units.first(where: { $0.id == id }) else { return }
+        let currentElapsed = elapsed(for: anchor, at: now)
+        let newElapsed = max(0, currentElapsed + elapsedDelta)
+        let targetIDs: Set<UUID>
+        if let pairID = anchor.pairID {
+            targetIDs = Set(state.units.filter { $0.pairID == pairID }.map { $0.id })
+        } else {
+            targetIDs = [id]
+        }
+        var units = state.units
+        for index in units.indices where targetIDs.contains(units[index].id) {
+            var unit = units[index]
+            let live = unitIsLive(unit)
+            unit.accumulatedSeconds = newElapsed
+            unit.startedAt = live ? now : nil
+            if unit.kind.isCountdown, newElapsed < unit.targetSeconds {
+                unit.alarmFired = false
+            }
+            units[index] = unit
+        }
+        state.units = units
+        save()
+        rescheduleNotifications(now: now)
+        tick(now: now)
     }
 
     // MARK: - Scheduled resets
@@ -244,37 +284,69 @@ final class TimerStore: ObservableObject {
         var anyChange = false
         var entries: [HistoryEntry] = []
         var units = state.units
+
+        // Standalone units process on their own; linked pair members process as one
+        // group so any member's due occurrence resets the whole pair at that date.
+        var groups: [[Int]] = []
+        var pairGroupIndex: [UUID: Int] = [:]
         for index in units.indices {
-            var unit = units[index]
-            guard unit.resetRule != .none else { continue }
-            var due = unit.resetRule.nextDue(after: unit.cycleStart)
-            var guardCount = 0
-            while let dueDate = due, dueDate <= now, guardCount < 500 {
-                guardCount += 1
-                let elapsedAtDue = unit.accumulatedSeconds + (unit.startedAt.map { max(0, dueDate.timeIntervalSince($0)) } ?? 0)
-                let remainingAtDue = unit.targetSeconds - elapsedAtDue
-                entries.append(HistoryEntry(
-                    unitID: unit.id,
-                    unitName: unit.name,
-                    resetType: .scheduled,
-                    periodStart: unit.cycleStart,
-                    periodEnd: dueDate,
-                    finalElapsed: elapsedAtDue,
-                    finalRemaining: remainingAtDue
-                ))
-                let wasActive = state.isRunning && unit.isEnabled && unit.startedAt != nil
-                unit.accumulatedSeconds = 0
-                unit.cycleStart = dueDate
-                unit.alarmFired = false
-                unit.startedAt = wasActive ? dueDate : nil
-                anyChange = true
-                due = unit.resetRule.nextDue(after: dueDate)
+            if let pairID = units[index].pairID {
+                if let groupIndex = pairGroupIndex[pairID] {
+                    groups[groupIndex].append(index)
+                } else {
+                    pairGroupIndex[pairID] = groups.count
+                    groups.append([index])
+                }
+            } else {
+                groups.append([index])
             }
-            units[index] = unit
+        }
+
+        for group in groups {
+            var guardCount = 0
+            while guardCount < 500 {
+                let dues = group.compactMap { index -> Date? in
+                    let unit = units[index]
+                    guard unit.resetRule != .none else { return nil }
+                    return unit.resetRule.nextDue(after: unit.cycleStart)
+                }
+                guard let dueDate = dues.min(), dueDate <= now else { break }
+                guardCount += 1
+
+                for index in group {
+                    var unit = units[index]
+                    let elapsedAtDue = unit.accumulatedSeconds + (unit.startedAt.map { max(0, dueDate.timeIntervalSince($0)) } ?? 0)
+                    let remainingAtDue = unit.targetSeconds - elapsedAtDue
+                    entries.append(HistoryEntry(
+                        unitID: unit.id,
+                        unitName: unit.name,
+                        resetType: .scheduled,
+                        periodStart: unit.cycleStart,
+                        periodEnd: dueDate,
+                        finalElapsed: elapsedAtDue,
+                        finalRemaining: remainingAtDue
+                    ))
+                    let wasActive = state.isRunning && unit.isEnabled && unit.startedAt != nil
+                    unit.accumulatedSeconds = 0
+                    unit.cycleStart = dueDate
+                    unit.alarmFired = false
+                    unit.startedAt = wasActive ? dueDate : nil
+                    units[index] = unit
+                    anyChange = true
+                }
+            }
         }
         if anyChange {
             state.units = units
-            appendHistory(entries)
+            // Groups process independently, so interleave entries chronologically
+            // while keeping original selection order for entries at the same instant.
+            let ordered = entries.enumerated().sorted { lhs, rhs in
+                if lhs.element.periodEnd != rhs.element.periodEnd {
+                    return lhs.element.periodEnd < rhs.element.periodEnd
+                }
+                return lhs.offset < rhs.offset
+            }.map { $0.element }
+            appendHistory(ordered)
         }
         return anyChange
     }

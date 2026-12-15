@@ -33,7 +33,6 @@ struct TimersView: View {
                     } label: {
                         Label("Add Timer", systemImage: "plus")
                     }
-                    .buttonStyle(.glass)
                 }
             }
             .safeAreaInset(edge: .bottom) {
@@ -123,10 +122,15 @@ struct TimerCardView: View {
     @EnvironmentObject private var store: TimerStore
     let unit: TimerUnit
     let onEdit: () -> Void
+    @State private var showAdjustSheet = false
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.25)) { context in
             card(at: context.date)
+        }
+        .sheet(isPresented: $showAdjustSheet) {
+            AdjustTimerSheet(unitID: unit.id)
+                .environmentObject(store)
         }
     }
 
@@ -166,18 +170,31 @@ struct TimerCardView: View {
 
             valueBlock(current: current, elapsedNow: elapsedNow, remainingNow: remainingNow, live: live)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Label("\(current.resetRule.shortLabel) reset", systemImage: "calendar.badge.clock")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                Spacer(minLength: 6)
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 8) {
                 Button {
                     store.manualReset(id: current.id)
                 } label: {
                     Label("Reset", systemImage: "arrow.counterclockwise")
                         .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 4)
+                        .lineLimit(1)
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+
+                Button {
+                    showAdjustSheet = true
+                } label: {
+                    Label("Adjust", systemImage: "plusminus")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
                 }
                 .buttonStyle(.glass)
                 .controlSize(.small)
@@ -185,9 +202,9 @@ struct TimerCardView: View {
                 Button {
                     onEdit()
                 } label: {
-                    Label("Schedule", systemImage: "slider.horizontal.3")
+                    Label("Edit", systemImage: "pencil")
                         .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 4)
+                        .lineLimit(1)
                 }
                 .buttonStyle(.glass)
                 .controlSize(.small)
